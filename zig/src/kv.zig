@@ -592,6 +592,10 @@ pub const Store = struct {
         return &self.shards[self.ownerIndex(key)];
     }
 
+    pub fn shardForHash(self: *Store, hash: u64) *Shard {
+        return &self.shards[self.ownerIndexHash(hash)];
+    }
+
     pub const CommandKind = enum {
         set,
         get,
@@ -2044,28 +2048,104 @@ pub const Store = struct {
         IdempotencyCapacity,
     } || std.mem.Allocator.Error;
 
-    fn binAppendInt(list: *std.ArrayList(u8), allocator: std.mem.Allocator, comptime T: type, value: T) !void {
+    fn binAppendInt(list: anytype, allocator: std.mem.Allocator, comptime T: type, value: T) !void {
         var buf: [@sizeOf(T)]u8 = undefined;
         std.mem.writeInt(T, &buf, value, .little);
         try list.appendSlice(allocator, &buf);
     }
 
-    fn idemScope(
+    /// Small-buffer byte builder: stack storage for the common
+    /// small WAL record / idempotency scope, heap spill only
+    /// past 1 KiB. Kills the per-write record-list allocation
+    /// (and its growth reallocations) on the hot path.
+    const SmallBuf = struct {
+        stack: [1024]u8 = undefined,
+        len: usize = 0,
+        heap: std.ArrayList(u8) = .empty,
+        // Explicit spill flag: after ensure() spills with an
+        // empty stack prefix, heap.items is still empty, so
+        // items.len cannot distinguish stack from heap storage
+        // (unchecked appends then wrote past the stack buffer).
+        spilled: bool = false,
+
+        fn items(self: *SmallBuf) []u8 {
+            if (self.spilled) return self.heap.items;
+            return self.stack[0..self.len];
+        }
+        fn append(self: *SmallBuf, allocator: std.mem.Allocator, byte: u8) !void {
+            try self.appendSlice(allocator, &.{byte});
+        }
+        fn appendSlice(self: *SmallBuf, allocator: std.mem.Allocator, bytes: []const u8) !void {
+            if (self.spilled) {
+                try self.heap.appendSlice(allocator, bytes);
+                return;
+            }
+            if (self.len + bytes.len <= self.stack.len) {
+                @memcpy(self.stack[self.len..][0..bytes.len], bytes);
+                self.len += bytes.len;
+                return;
+            }
+            try self.heap.ensureTotalCapacity(allocator, self.len + bytes.len);
+            self.heap.appendSliceAssumeCapacity(self.stack[0..self.len]);
+            self.spilled = true;
+            self.heap.appendSliceAssumeCapacity(bytes);
+        }
+        fn deinit(self: *SmallBuf, allocator: std.mem.Allocator) void {
+            self.heap.deinit(allocator);
+        }
+        /// Reserve room for `additional` more bytes (spilling to
+        /// heap once if needed), after which the unchecked
+        /// appends below cannot fail or reallocate. Record
+        /// builders know their exact size up front; paying a
+        /// capacity branch + error union per field (5-7 per
+        /// write) was measurable on the deep-pipeline path.
+        fn ensure(self: *SmallBuf, allocator: std.mem.Allocator, additional: usize) !void {
+            if (self.spilled) {
+                try self.heap.ensureUnusedCapacity(allocator, additional);
+                return;
+            }
+            if (self.len + additional <= self.stack.len) return;
+            try self.heap.ensureTotalCapacity(allocator, self.len + additional);
+            self.heap.appendSliceAssumeCapacity(self.stack[0..self.len]);
+            self.spilled = true;
+        }
+        fn appendByteUnchecked(self: *SmallBuf, byte: u8) void {
+            if (self.spilled) {
+                self.heap.appendAssumeCapacity(byte);
+            } else {
+                self.stack[self.len] = byte;
+                self.len += 1;
+            }
+        }
+        fn appendSliceUnchecked(self: *SmallBuf, bytes: []const u8) void {
+            if (self.spilled) {
+                self.heap.appendSliceAssumeCapacity(bytes);
+            } else {
+                @memcpy(self.stack[self.len..][0..bytes.len], bytes);
+                self.len += bytes.len;
+            }
+        }
+        fn appendIntUnchecked(self: *SmallBuf, comptime T: type, value: T) void {
+            var buf: [@sizeOf(T)]u8 = undefined;
+            std.mem.writeInt(T, &buf, value, .little);
+            self.appendSliceUnchecked(&buf);
+        }
+    };
+
+    fn idemScopeInto(
+        buf: *SmallBuf,
         allocator: std.mem.Allocator,
         principal: []const u8,
         client_id: *const [16]u8,
         key: []const u8,
         idem_key: *const [16]u8,
-    ) ![]u8 {
-        var list: std.ArrayList(u8) = .empty;
-        errdefer list.deinit(allocator);
-        try binAppendInt(&list, allocator, u16, @intCast(principal.len));
-        try list.appendSlice(allocator, principal);
-        try list.appendSlice(allocator, client_id);
-        try binAppendInt(&list, allocator, u16, @intCast(key.len));
-        try list.appendSlice(allocator, key);
-        try list.appendSlice(allocator, idem_key);
-        return list.toOwnedSlice(allocator);
+    ) !void {
+        try binAppendInt(buf, allocator, u16, @intCast(principal.len));
+        try buf.appendSlice(allocator, principal);
+        try buf.appendSlice(allocator, client_id);
+        try binAppendInt(buf, allocator, u16, @intCast(key.len));
+        try buf.appendSlice(allocator, key);
+        try buf.appendSlice(allocator, idem_key);
     }
 
     /// Insert/replace a dedup record. Takes ownership of `scope`
@@ -2232,7 +2312,6 @@ pub const Store = struct {
         if (!cur.done()) return error.InvalidBinRecord;
         return rec;
     }
-
 
     // -- OPB builders for gossip anti-entropy / snapshot ---------
     // Owned payloads; the receiver validates via
@@ -2473,7 +2552,11 @@ pub const Store = struct {
                 const inner = parseBinRecord(rec.inner) catch return error.InvalidBinRecord;
                 try self.applyBinRecordLocked(shard, inner);
                 if (rec.expires_ms > sys.wallMilliNow()) {
-                    const scope = try idemScope(allocator, rec.principal, &rec.client_id, key, &rec.idem_key);
+                    var scope_buf: SmallBuf = .{};
+                    defer scope_buf.deinit(allocator);
+                    try idemScopeInto(&scope_buf, allocator, rec.principal, &rec.client_id, key, &rec.idem_key);
+                    const scope = try allocator.dupe(u8, scope_buf.items());
+                    errdefer allocator.free(scope);
                     try shard.idem.ensureUnusedCapacity(1);
                     self.idemInsertLocked(shard, scope, .{
                         .fingerprint = rec.fingerprint,
@@ -2534,9 +2617,14 @@ pub const Store = struct {
             // duplicates serialize here by construction.
             var scope: ?[]u8 = null;
             defer if (scope) |s| allocator.free(s);
+            var scope_buf: SmallBuf = .{};
+            defer scope_buf.deinit(allocator);
             if (idem) |req| {
-                scope = try idemScope(allocator, req.principal, &req.client_id, key, &req.idem_key);
-                if (shard.idem.get(scope.?)) |existing| {
+                // Lookup scope built on the stack; the owned copy
+                // is allocated only once the op is known to
+                // execute (never for a deduped/conflict reply).
+                try idemScopeInto(&scope_buf, allocator, req.principal, &req.client_id, key, &req.idem_key);
+                if (shard.idem.get(scope_buf.items())) |existing| {
                     if (existing.expires_ms > sys.wallMilliNow()) {
                         if (!std.mem.eql(u8, &existing.fingerprint, &req.fingerprint))
                             return error.IdempotencyConflict;
@@ -2551,7 +2639,7 @@ pub const Store = struct {
                         };
                     }
                     // Expired: treated as a new op.
-                    const kv = shard.idem.fetchRemove(scope.?).?;
+                    const kv = shard.idem.fetchRemove(scope_buf.items()).?;
                     allocator.free(kv.key);
                     _ = self.idem_total.fetchSub(1, .monotonic);
                 }
@@ -2574,9 +2662,10 @@ pub const Store = struct {
                         return error.IdempotencyCapacity;
                 }
                 try shard.idem.ensureUnusedCapacity(1);
+                scope = try allocator.dupe(u8, scope_buf.items());
             }
 
-            var record: std.ArrayList(u8) = .empty;
+            var record: SmallBuf = .{};
             defer record.deinit(allocator);
             var commit: BinCommit = .none;
             var committed = false;
@@ -2596,12 +2685,13 @@ pub const Store = struct {
                     commit = .{ .set_value = try self.prepareValuePutLocked(shard, key, hash, o.value) };
                     if (expiry_action == .set)
                         expiry_slot = try prepareSlotHash(i64, &shard.expiry, allocator, key, hash);
-                    try record.append(allocator, 0x01);
-                    try binAppendInt(&record, allocator, u16, @intCast(key.len));
-                    try binAppendInt(&record, allocator, u32, @intCast(o.value.len));
-                    try binAppendInt(&record, allocator, i64, expiry_deadline);
-                    try record.appendSlice(allocator, key);
-                    try record.appendSlice(allocator, o.value);
+                    try record.ensure(allocator, 15 + key.len + o.value.len);
+                    record.appendByteUnchecked(0x01);
+                    record.appendIntUnchecked(u16, @intCast(key.len));
+                    record.appendIntUnchecked(u32, @intCast(o.value.len));
+                    record.appendIntUnchecked(i64, expiry_deadline);
+                    record.appendSliceUnchecked(key);
+                    record.appendSliceUnchecked(o.value);
                     lsm_action = .put;
                     result = .{ .kind = .ok };
                 },
@@ -2611,9 +2701,10 @@ pub const Store = struct {
                         shard.expiry.containsAdapted(key, PrehashedKey{ .hash_value = hash });
                     commit = .purge;
                     skip_wal = !existed and !orphan_expiry;
-                    try record.append(allocator, 0x02);
-                    try binAppendInt(&record, allocator, u16, @intCast(key.len));
-                    try record.appendSlice(allocator, key);
+                    try record.ensure(allocator, 3 + key.len);
+                    record.appendByteUnchecked(0x02);
+                    record.appendIntUnchecked(u16, @intCast(key.len));
+                    record.appendSliceUnchecked(key);
                     lsm_action = .delete;
                     result = .{ .kind = .int, .int = if (existed) 1 else 0 };
                 },
@@ -2674,13 +2765,14 @@ pub const Store = struct {
                     const abs_pos = if (negative) counter.pos.getEntry(self.node_id) else node_value;
                     const abs_neg = if (negative) node_value else if (counter.neg) |neg| neg.getEntry(self.node_id) else 0;
                     commit = .{ .incr_entry = .{ .entry = entry_ptr.?, .value = node_value } };
-                    try record.append(allocator, 0x03);
-                    try binAppendInt(&record, allocator, u16, @intCast(key.len));
-                    try record.append(allocator, @intCast(self.node_id.len));
-                    try binAppendInt(&record, allocator, i64, abs_pos);
-                    try binAppendInt(&record, allocator, i64, abs_neg);
-                    try record.appendSlice(allocator, key);
-                    try record.appendSlice(allocator, self.node_id);
+                    try record.ensure(allocator, 20 + key.len + self.node_id.len);
+                    record.appendByteUnchecked(0x03);
+                    record.appendIntUnchecked(u16, @intCast(key.len));
+                    record.appendByteUnchecked(@intCast(self.node_id.len));
+                    record.appendIntUnchecked(i64, abs_pos);
+                    record.appendIntUnchecked(i64, abs_neg);
+                    record.appendSliceUnchecked(key);
+                    record.appendSliceUnchecked(self.node_id);
                     result = .{ .kind = .int, .int = @intCast(new_total) };
                 },
                 .setctr => |o| {
@@ -2697,12 +2789,13 @@ pub const Store = struct {
                     }
                     const slot = try prepareSlotHash(crdt.PNCounter, &shard.counters, allocator, key, hash);
                     commit = .{ .counter_replace = .{ .slot = slot, .counter = fresh } };
-                    try record.append(allocator, 0x04);
-                    try binAppendInt(&record, allocator, u16, @intCast(key.len));
-                    try record.append(allocator, @intCast(self.node_id.len));
-                    try binAppendInt(&record, allocator, i64, o.value);
-                    try record.appendSlice(allocator, key);
-                    try record.appendSlice(allocator, self.node_id);
+                    try record.ensure(allocator, 12 + key.len + self.node_id.len);
+                    record.appendByteUnchecked(0x04);
+                    record.appendIntUnchecked(u16, @intCast(key.len));
+                    record.appendByteUnchecked(@intCast(self.node_id.len));
+                    record.appendIntUnchecked(i64, o.value);
+                    record.appendSliceUnchecked(key);
+                    record.appendSliceUnchecked(self.node_id);
                     result = .{ .kind = .ok };
                 },
                 .addset => |o| {
@@ -2722,14 +2815,15 @@ pub const Store = struct {
                         expiry_action = .set;
                         expiry_slot = try prepareSlotHash(i64, &shard.expiry, allocator, key, hash);
                     }
-                    try record.append(allocator, 0x05);
-                    try binAppendInt(&record, allocator, u16, @intCast(key.len));
-                    try binAppendInt(&record, allocator, u16, @intCast(o.member.len));
-                    try binAppendInt(&record, allocator, u16, @intCast(tag.len));
-                    try binAppendInt(&record, allocator, i64, expiry_deadline);
-                    try record.appendSlice(allocator, key);
-                    try record.appendSlice(allocator, o.member);
-                    try record.appendSlice(allocator, tag);
+                    try record.ensure(allocator, 15 + key.len + o.member.len + tag.len);
+                    record.appendByteUnchecked(0x05);
+                    record.appendIntUnchecked(u16, @intCast(key.len));
+                    record.appendIntUnchecked(u16, @intCast(o.member.len));
+                    record.appendIntUnchecked(u16, @intCast(tag.len));
+                    record.appendIntUnchecked(i64, expiry_deadline);
+                    record.appendSliceUnchecked(key);
+                    record.appendSliceUnchecked(o.member);
+                    record.appendSliceUnchecked(tag);
                     result = .{ .kind = .int, .int = if (added) 1 else 0 };
                 },
                 .delset => |o| {
@@ -2740,12 +2834,13 @@ pub const Store = struct {
                     const present = if (set_ptr) |s| s.contains(o.member) else false;
                     if (!present) {
                         skip_wal = true;
-                        try record.append(allocator, 0x06);
-                        try binAppendInt(&record, allocator, u16, @intCast(key.len));
-                        try binAppendInt(&record, allocator, u16, @intCast(o.member.len));
-                        try binAppendInt(&record, allocator, u32, 0);
-                        try record.appendSlice(allocator, key);
-                        try record.appendSlice(allocator, o.member);
+                        try record.ensure(allocator, 9 + key.len + o.member.len);
+                        record.appendByteUnchecked(0x06);
+                        record.appendIntUnchecked(u16, @intCast(key.len));
+                        record.appendIntUnchecked(u16, @intCast(o.member.len));
+                        record.appendIntUnchecked(u32, 0);
+                        record.appendSliceUnchecked(key);
+                        record.appendSliceUnchecked(o.member);
                         result = .{ .kind = .int, .int = 0 };
                     } else {
                         const s = set_ptr.?;
@@ -2810,21 +2905,23 @@ pub const Store = struct {
                     } else {
                         skip_wal = true;
                     }
-                    try record.append(allocator, 0x07);
-                    try binAppendInt(&record, allocator, u16, @intCast(key.len));
-                    try binAppendInt(&record, allocator, i64, expiry_deadline);
-                    try record.appendSlice(allocator, key);
+                    try record.ensure(allocator, 11 + key.len);
+                    record.appendByteUnchecked(0x07);
+                    record.appendIntUnchecked(u16, @intCast(key.len));
+                    record.appendIntUnchecked(i64, expiry_deadline);
+                    record.appendSliceUnchecked(key);
                     result = .{ .kind = .boolean, .int = if (existed) 1 else 0 };
                 },
                 .hset => |o| {
                     commit = .{ .hash_set = try self.prepareHashSetLocked(shard, key, hash, o.field, o.value) };
-                    try record.append(allocator, 0x08);
-                    try binAppendInt(&record, allocator, u16, @intCast(key.len));
-                    try binAppendInt(&record, allocator, u16, @intCast(o.field.len));
-                    try binAppendInt(&record, allocator, u32, @intCast(o.value.len));
-                    try record.appendSlice(allocator, key);
-                    try record.appendSlice(allocator, o.field);
-                    try record.appendSlice(allocator, o.value);
+                    try record.ensure(allocator, 15 + key.len + o.field.len + o.value.len);
+                    record.appendByteUnchecked(0x08);
+                    record.appendIntUnchecked(u16, @intCast(key.len));
+                    record.appendIntUnchecked(u16, @intCast(o.field.len));
+                    record.appendIntUnchecked(u32, @intCast(o.value.len));
+                    record.appendSliceUnchecked(key);
+                    record.appendSliceUnchecked(o.field);
+                    record.appendSliceUnchecked(o.value);
                     result = .{ .kind = .ok };
                 },
                 .hdel => |o| {
@@ -2835,11 +2932,12 @@ pub const Store = struct {
                     };
                     commit = .{ .hdel = .{ .field = o.field } };
                     skip_wal = !removed;
-                    try record.append(allocator, 0x09);
-                    try binAppendInt(&record, allocator, u16, @intCast(key.len));
-                    try binAppendInt(&record, allocator, u16, @intCast(o.field.len));
-                    try record.appendSlice(allocator, key);
-                    try record.appendSlice(allocator, o.field);
+                    try record.ensure(allocator, 5 + key.len + o.field.len);
+                    record.appendByteUnchecked(0x09);
+                    record.appendIntUnchecked(u16, @intCast(key.len));
+                    record.appendIntUnchecked(u16, @intCast(o.field.len));
+                    record.appendSliceUnchecked(key);
+                    record.appendSliceUnchecked(o.field);
                     result = .{ .kind = .int, .int = if (removed) 1 else 0 };
                 },
                 .hincrby => |o| {
@@ -2856,12 +2954,13 @@ pub const Store = struct {
                     var num_buf: [24]u8 = undefined;
                     const num = wal_mod.Wal.formatI64(&num_buf, new_value[0]);
                     commit = .{ .hash_set = try self.prepareHashSetLocked(shard, key, hash, o.field, num) };
-                    try record.append(allocator, 0x0a);
-                    try binAppendInt(&record, allocator, u16, @intCast(key.len));
-                    try binAppendInt(&record, allocator, u16, @intCast(o.field.len));
-                    try binAppendInt(&record, allocator, i64, new_value[0]);
-                    try record.appendSlice(allocator, key);
-                    try record.appendSlice(allocator, o.field);
+                    try record.ensure(allocator, 13 + key.len + o.field.len);
+                    record.appendByteUnchecked(0x0a);
+                    record.appendIntUnchecked(u16, @intCast(key.len));
+                    record.appendIntUnchecked(u16, @intCast(o.field.len));
+                    record.appendIntUnchecked(i64, new_value[0]);
+                    record.appendSliceUnchecked(key);
+                    record.appendSliceUnchecked(o.field);
                     result = .{ .kind = .int, .int = new_value[0] };
                 },
             }
@@ -2870,28 +2969,36 @@ pub const Store = struct {
             // record when idempotent. No-op mutations skip the WAL
             // unless a dedup record must persist.
             if (!skip_wal or idem != null) {
-                const payload = if (idem) |req| blk: {
-                    var wrapped: std.ArrayList(u8) = .empty;
-                    errdefer wrapped.deinit(allocator);
-                    try wrapped.append(allocator, 0x0b);
-                    try binAppendInt(&wrapped, allocator, u16, @intCast(req.principal.len));
-                    try wrapped.appendSlice(allocator, req.principal);
-                    try wrapped.appendSlice(allocator, &req.client_id);
-                    try wrapped.appendSlice(allocator, &req.idem_key);
-                    try wrapped.appendSlice(allocator, &req.fingerprint);
-                    try wrapped.append(allocator, switch (result.kind) {
+                // The WAL takes the record as parts (no contiguous
+                // payload copy); a heap payload is materialized
+                // only when a replicator actually consumes it.
+                if (idem) |req| {
+                    var prefix: SmallBuf = .{};
+                    defer prefix.deinit(allocator);
+                    try prefix.append(allocator, 0x0b);
+                    try binAppendInt(&prefix, allocator, u16, @intCast(req.principal.len));
+                    try prefix.appendSlice(allocator, req.principal);
+                    try prefix.appendSlice(allocator, &req.client_id);
+                    try prefix.appendSlice(allocator, &req.idem_key);
+                    try prefix.appendSlice(allocator, &req.fingerprint);
+                    try prefix.append(allocator, switch (result.kind) {
                         .ok => 0,
                         .int => 1,
                         .boolean => 2,
                     });
-                    try binAppendInt(&wrapped, allocator, i64, result.int);
-                    try binAppendInt(&wrapped, allocator, i64, req.expires_ms);
-                    try binAppendInt(&wrapped, allocator, u32, @intCast(record.items.len));
-                    try wrapped.appendSlice(allocator, record.items);
-                    break :blk try wrapped.toOwnedSlice(allocator);
-                } else try allocator.dupe(u8, record.items);
-                repl_payload = payload;
-                if (self.wal) |w| try w.appendBinaryStripe(wal_mod.stripeForHash(hash), payload);
+                    try binAppendInt(&prefix, allocator, i64, result.int);
+                    try binAppendInt(&prefix, allocator, i64, req.expires_ms);
+                    try binAppendInt(&prefix, allocator, u32, @intCast(record.items().len));
+                    if (self.wal) |w| try w.appendBinaryPartsStripe(wal_mod.stripeForHash(hash), &.{ prefix.items(), record.items() });
+                    if (self.replicate_fn != null) {
+                        repl_payload = try std.mem.concat(allocator, u8, &.{ prefix.items(), record.items() });
+                    }
+                } else {
+                    if (self.wal) |w| try w.appendBinaryStripe(wal_mod.stripeForHash(hash), record.items());
+                    if (self.replicate_fn != null) {
+                        repl_payload = try allocator.dupe(u8, record.items());
+                    }
+                }
             }
 
             // Commit in memory (infallible: prepared above).
@@ -3080,19 +3187,31 @@ pub const Store = struct {
     /// total as decimal — v1 GET semantics) to `out`. False when
     /// the key has neither. One copy, under the shard lock.
     pub fn appendValueInto(self: *Store, key: []const u8, out: *std.ArrayList(u8)) !bool {
-        const shard = self.shardFor(key);
+        return self.appendValueIntoAlloc(key, out, self.allocator);
+    }
+
+    /// appendValueInto with the caller's allocator for `out`
+    /// growth (the reply slab's allocator need not be the
+    /// store's; mixing them corrupts the list).
+    pub fn appendValueIntoAlloc(self: *Store, key: []const u8, out: *std.ArrayList(u8), allocator: std.mem.Allocator) !bool {
+        return self.appendValueIntoHashAlloc(key, keyHash(key), out, allocator);
+    }
+
+    /// appendValueIntoAlloc with a caller-computed key hash:
+    /// the v2 GET path hashed the key twice (shardFor + here).
+    pub fn appendValueIntoHashAlloc(self: *Store, key: []const u8, hash: u64, out: *std.ArrayList(u8), allocator: std.mem.Allocator) !bool {
+        const shard = self.shardForHash(hash);
         shard.mutex.lock();
         defer shard.mutex.unlock();
-        const hash = keyHash(key);
         _ = self.expireIfDueLocked(shard, key, hash);
         if (shard.values.getPtrAdapted(key, PrehashedKey{ .hash_value = hash })) |v| {
-            try out.appendSlice(self.allocator, v.slice());
+            try out.appendSlice(allocator, v.slice());
             return true;
         }
         if (shard.counters.count() > 0) {
             if (shard.counters.getPtrAdapted(key, PrehashedKey{ .hash_value = hash })) |counter| {
                 var num_buf: [24]u8 = undefined;
-                try out.appendSlice(self.allocator, wal_mod.Wal.formatI64(&num_buf, counter.total()));
+                try out.appendSlice(allocator, wal_mod.Wal.formatI64(&num_buf, counter.total()));
                 return true;
             }
         }
@@ -3101,10 +3220,13 @@ pub const Store = struct {
 
     /// TTL in milliseconds: -2 no key, -1 no expiry, else ms left.
     pub fn ttlMs(self: *Store, key: []const u8) i64 {
-        const shard = self.shardFor(key);
+        return self.ttlMsHash(key, keyHash(key));
+    }
+
+    pub fn ttlMsHash(self: *Store, key: []const u8, hash: u64) i64 {
+        const shard = self.shardForHash(hash);
         shard.mutex.lock();
         defer shard.mutex.unlock();
-        const hash = keyHash(key);
         _ = self.expireIfDueLocked(shard, key, hash);
         if (!keyExistsLocked(shard, key, hash)) return -2;
         if (shard.expiry.count() == 0) return -1;
@@ -3159,6 +3281,21 @@ pub const Store = struct {
         const hash_ptr = shard.hashes.getPtrAdapted(key, PrehashedKey{ .hash_value = hash }) orelse return null;
         const value = hash_ptr.map.get(field) orelse return null;
         return try allocator.dupe(u8, value);
+    }
+
+    /// Append a hash field value directly to `out` (one copy,
+    /// under the shard lock). False when key/field is absent.
+    pub fn hgetAppendInto(self: *Store, key: []const u8, field: []const u8, out: *std.ArrayList(u8), allocator: std.mem.Allocator) !bool {
+        const shard = self.shardFor(key);
+        shard.mutex.lock();
+        defer shard.mutex.unlock();
+        const hash = keyHash(key);
+        _ = self.expireIfDueLocked(shard, key, hash);
+        if (shard.hashes.count() == 0) return false;
+        const hash_ptr = shard.hashes.getPtrAdapted(key, PrehashedKey{ .hash_value = hash }) orelse return false;
+        const value = hash_ptr.map.get(field) orelse return false;
+        try out.appendSlice(allocator, value);
+        return true;
     }
 
     pub fn hlen(self: *Store, key: []const u8) i64 {
@@ -3385,7 +3522,7 @@ pub const Store = struct {
 
     /// Snapshot load: one dedup record under its composite scope
     /// key, routed to the shard that owns the scope's target key.
-    /// The scope layout is idemScope's; target key is re-parsed
+    /// The scope layout is idemScopeInto's; target key is re-parsed
     /// here so snapshot code never needs the layout.
     pub fn idemDirect(self: *Store, scope: []const u8, record: IdemRecord) !void {
         var cur = BinCursor{ .data = scope };

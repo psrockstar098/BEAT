@@ -51,6 +51,12 @@ pub const max_push_payload: u32 = 256 * 1024;
 pub const max_subscriptions: u32 = 10000;
 pub const max_member: u32 = 1024;
 pub const push_queue_bytes: usize = 256 * 1024;
+/// HELLO body cap: fixed part is 40 B and every defined TLV is
+/// <=64 B, so 4 KiB is generous headroom. Enforced from the
+/// frame header before the body is buffered/parsed, so a
+/// pre-auth peer cannot make the transport buffer a 16 MiB
+/// HELLO (the generic frame cap) that can never be valid.
+pub const max_hello_body: u32 = 4096;
 /// WAL admission bound (section 9C level 6): beyond this many
 /// unflushed records, writes shed as OVERLOADED NOT_EXECUTED
 /// instead of queueing without bound. Far above any reactor
@@ -101,11 +107,7 @@ pub const Op = enum(u8) {
 
     pub fn known(self: Op) bool {
         return switch (self) {
-            .hello, .ping, .get, .set, .del, .incr, .incrby, .decrby, .setctr,
-            .addset, .delset, .hasset, .card, .members, .expire, .ttl, .setex,
-            .addsetex, .publish, .subscribe, .psubscribe, .unsubscribe,
-            .channels, .batch, .stats, .auth, .quit, .cancel, .hset, .hget,
-            .hdel, .hgetall, .hlen, .hincrby, .scan, .mget, .mset => true,
+            .hello, .ping, .get, .set, .del, .incr, .incrby, .decrby, .setctr, .addset, .delset, .hasset, .card, .members, .expire, .ttl, .setex, .addsetex, .publish, .subscribe, .psubscribe, .unsubscribe, .channels, .batch, .stats, .auth, .quit, .cancel, .hset, .hget, .hdel, .hgetall, .hlen, .hincrby, .scan, .mget, .mset => true,
             _ => false,
         };
     }
@@ -114,10 +116,8 @@ pub const Op = enum(u8) {
     /// C connection. BATCH is its own envelope class here.
     pub fn class(self: Op) enum { r, w, p, c, batch, unknown } {
         return switch (self) {
-            .get, .hasset, .card, .members, .ttl, .hget, .hgetall, .hlen,
-            .channels, .stats, .mget, .scan, .ping => .r,
-            .set, .del, .incr, .incrby, .decrby, .setctr, .addset, .delset,
-            .expire, .setex, .addsetex, .hset, .hdel, .hincrby, .mset => .w,
+            .get, .hasset, .card, .members, .ttl, .hget, .hgetall, .hlen, .channels, .stats, .mget, .scan, .ping => .r,
+            .set, .del, .incr, .incrby, .decrby, .setctr, .addset, .delset, .expire, .setex, .addsetex, .hset, .hdel, .hincrby, .mset => .w,
             .publish => .p,
             .hello, .subscribe, .psubscribe, .unsubscribe, .auth, .quit, .cancel => .c,
             .batch => .batch,
@@ -133,8 +133,7 @@ pub const Op = enum(u8) {
     /// Single-key W ops that may carry an idempotency key (spec 18).
     pub fn idemLegal(self: Op) bool {
         return switch (self) {
-            .set, .del, .incr, .incrby, .decrby, .setctr, .addset, .delset,
-            .expire, .setex, .addsetex, .hset, .hdel, .hincrby => true,
+            .set, .del, .incr, .incrby, .decrby, .setctr, .addset, .delset, .expire, .setex, .addsetex, .hset, .hdel, .hincrby => true,
             else => false,
         };
     }
@@ -268,6 +267,15 @@ const Sub = struct {
     max_frame_body: u32,
 };
 
+pub const stats_shards: usize = 64;
+
+const StatsShard = struct {
+    ops: std.atomic.Value(u64) = .init(0),
+    errors: std.atomic.Value(u64) = .init(0),
+    pushes: std.atomic.Value(u64) = .init(0),
+    _pad: [40]u8 = @splat(0),
+};
+
 pub const Server = struct {
     allocator: Allocator,
     store: *Store,
@@ -281,14 +289,22 @@ pub const Server = struct {
     /// unsubscribe take it too, so an ack can never race a
     /// delivery snapshot.
     mutex: sys.Mutex = .{},
-    subs: std.ArrayList(*Sub) = .empty,
+    /// Exact-channel subscription index: publish touches only
+    /// the target channel's bucket plus pattern subscriptions,
+    /// never every subscription on the node. Bucket keys are
+    /// owned dupes, removed with their last subscriber.
+    exact_subs: std.StringHashMap(std.ArrayList(*Sub)),
+    pattern_subs: std.ArrayList(*Sub) = .empty,
+    sub_count: std.atomic.Value(usize) = .init(0),
     channel_seq: std.StringHashMap(u64),
     next_sub_id: std.atomic.Value(u64) = .init(1),
     next_conn_id: std.atomic.Value(u64) = .init(1),
     conn_count: std.atomic.Value(u64) = .init(0),
-    ops_total: std.atomic.Value(u64) = .init(0),
-    errors_total: std.atomic.Value(u64) = .init(0),
-    pushes_total: std.atomic.Value(u64) = .init(0),
+    /// Per-reactor stats shards (one cache line each): a
+    /// connection increments only its own reactor's shard, so
+    /// ops/errors/pushes never bounce one global atomic between
+    /// cores. STATS sums the shards (rare, read-only).
+    stats: [stats_shards]StatsShard = @splat(.{}),
 
     pub fn init(allocator: Allocator, store: *Store, config: Config) !*Server {
         const self = try allocator.create(Server);
@@ -315,6 +331,7 @@ pub const Server = struct {
             .auth_token = token,
             .epoch = epoch,
             .started_ms = sys.milliNow(),
+            .exact_subs = std.StringHashMap(std.ArrayList(*Sub)).init(allocator),
             .channel_seq = std.StringHashMap(u64).init(allocator),
         };
         // v1 PUBLISH also reaches v2 subscribers.
@@ -324,14 +341,15 @@ pub const Server = struct {
 
     pub fn deinit(self: *Server) void {
         self.store.setPublishHook(null, null);
-        for (self.subs.items) |sub| {
-            sub.sink.deactivate();
-            sub.sink.release();
-            self.allocator.free(sub.channel);
-            if (sub.pattern) |p| self.allocator.free(p);
-            self.allocator.destroy(sub);
+        var eit = self.exact_subs.iterator();
+        while (eit.next()) |entry| {
+            for (entry.value_ptr.items) |sub| self.destroySub(sub);
+            entry.value_ptr.deinit(self.allocator);
+            self.allocator.free(entry.key_ptr.*);
         }
-        self.subs.deinit(self.allocator);
+        self.exact_subs.deinit();
+        for (self.pattern_subs.items) |sub| self.destroySub(sub);
+        self.pattern_subs.deinit(self.allocator);
         var it = self.channel_seq.keyIterator();
         while (it.next()) |k| self.allocator.free(k.*);
         self.channel_seq.deinit();
@@ -341,6 +359,32 @@ pub const Server = struct {
 
     pub fn authRequired(self: *const Server) bool {
         return self.auth_token != null;
+    }
+
+    fn destroySub(self: *Server, sub: *Sub) void {
+        sub.sink.deactivate();
+        sub.sink.release();
+        self.allocator.free(sub.channel);
+        if (sub.pattern) |p| self.allocator.free(p);
+        self.allocator.destroy(sub);
+    }
+
+    pub fn opsTotal(self: *Server) u64 {
+        var total: u64 = 0;
+        for (&self.stats) |*shard| total += shard.ops.load(.monotonic);
+        return total;
+    }
+
+    pub fn errorsTotal(self: *Server) u64 {
+        var total: u64 = 0;
+        for (&self.stats) |*shard| total += shard.errors.load(.monotonic);
+        return total;
+    }
+
+    pub fn pushesTotal(self: *Server) u64 {
+        var total: u64 = 0;
+        for (&self.stats) |*shard| total += shard.pushes.load(.monotonic);
+        return total;
     }
 
     pub fn maxDurability(self: *const Server) u8 {
@@ -361,7 +405,12 @@ pub const Server = struct {
     /// Payload cap for the publisher is checked by the caller;
     /// per-subscriber caps drop that subscriber's copy (seq gap).
     pub fn deliverPush(self: *Server, channel: []const u8, msg: []const u8) usize {
-        const result = self.deliverPushInner(channel, msg, null, self.epoch);
+        return self.deliverPushFrom(channel, msg, std.hash.Wyhash.hash(0, channel) % stats_shards);
+    }
+
+    /// deliverPush attributed to a reactor stats shard.
+    pub fn deliverPushFrom(self: *Server, channel: []const u8, msg: []const u8, shard: usize) usize {
+        const result = self.deliverPushInner(channel, msg, null, self.epoch, shard);
         // Cross-node forwarding after local delivery and outside
         // the sequencer lock (gossip does network I/O). Origin
         // seq/epoch travel with the message; peers never
@@ -375,10 +424,38 @@ pub const Server = struct {
     /// Ordering across nodes is therefore origin-scoped and
     /// at-most-once (spec cross-node push).
     pub fn deliverPushRemote(self: *Server, channel: []const u8, msg: []const u8, seq: u64, epoch: u64) usize {
-        return self.deliverPushInner(channel, msg, seq, epoch).delivered;
+        return self.deliverPushInner(channel, msg, seq, epoch, std.hash.Wyhash.hash(0, channel) % stats_shards).delivered;
     }
 
-    fn deliverPushInner(self: *Server, channel: []const u8, msg: []const u8, given_seq: ?u64, epoch: u64) struct { delivered: usize, seq: u64 } {
+    /// Build one PUSH frame into `buf` (must fit header + body).
+    /// Returns the frame slice. PUSH body: channel_len u16 +
+    /// channel, pattern_len u16 + pattern (0 = exact), seq u64,
+    /// epoch u64, payload.
+    fn buildPushFrame(buf: []u8, channel: []const u8, pattern: []const u8, seq: u64, epoch: u64, msg: []const u8) []u8 {
+        const body_len = 2 + channel.len + 2 + pattern.len + 8 + 8 + msg.len;
+        buf[0] = @backingInt(ReplyType.push);
+        buf[1] = 0;
+        std.mem.writeInt(u16, buf[2..4], 0, .little);
+        std.mem.writeInt(u32, buf[4..8], @intCast(body_len), .little);
+        var pos: usize = 8;
+        std.mem.writeInt(u16, buf[pos..][0..2], @intCast(channel.len), .little);
+        pos += 2;
+        @memcpy(buf[pos..][0..channel.len], channel);
+        pos += channel.len;
+        std.mem.writeInt(u16, buf[pos..][0..2], @intCast(pattern.len), .little);
+        pos += 2;
+        @memcpy(buf[pos..][0..pattern.len], pattern);
+        pos += pattern.len;
+        std.mem.writeInt(u64, buf[pos..][0..8], seq, .little);
+        pos += 8;
+        std.mem.writeInt(u64, buf[pos..][0..8], epoch, .little);
+        pos += 8;
+        @memcpy(buf[pos..][0..msg.len], msg);
+        pos += msg.len;
+        return buf[0..pos];
+    }
+
+    fn deliverPushInner(self: *Server, channel: []const u8, msg: []const u8, given_seq: ?u64, epoch: u64, shard: usize) struct { delivered: usize, seq: u64 } {
         self.mutex.lock();
         defer self.mutex.unlock();
         // Assign seq under the sequencer lock (local origin only).
@@ -396,67 +473,126 @@ pub const Server = struct {
             break :blk 1;
         };
         var delivered: usize = 0;
-        for (self.subs.items) |sub| {
-            const matched = if (sub.pattern) |pattern|
-                patternMatch(pattern, channel)
-            else
-                std.mem.eql(u8, sub.channel, channel);
-            if (!matched) continue;
+        // Frame storage: stack for the common small push, one
+        // reused heap buffer beyond that — never one allocation
+        // per subscriber (the sink still copies into its queue).
+        var stack_frame: [8192]u8 = undefined;
+        var heap_frame: std.ArrayList(u8) = .empty;
+        defer heap_frame.deinit(self.allocator);
+        const frameFor = struct {
+            fn call(
+                stack: []u8,
+                heap: *std.ArrayList(u8),
+                allocator: Allocator,
+                ch: []const u8,
+                pattern: []const u8,
+                s: u64,
+                e: u64,
+                m: []const u8,
+            ) ?[]u8 {
+                const total = 8 + 2 + ch.len + 2 + pattern.len + 8 + 8 + m.len;
+                if (total <= stack.len)
+                    return buildPushFrame(stack, ch, pattern, s, e, m);
+                heap.clearRetainingCapacity();
+                heap.resize(allocator, total) catch return null;
+                return buildPushFrame(heap.items, ch, pattern, s, e, m);
+            }
+        }.call;
+        // Exact bucket only: O(subscribers of this channel).
+        if (self.exact_subs.get(channel)) |bucket| {
+            var frame: ?[]u8 = null;
+            for (bucket.items) |sub| {
+                if (msg.len > sub.max_push_payload) continue;
+                const body_len = 2 + channel.len + 2 + 8 + 8 + msg.len;
+                if (body_len > sub.max_frame_body) continue;
+                if (frame == null)
+                    frame = frameFor(&stack_frame, &heap_frame, self.allocator, channel, "", seq, epoch, msg) orelse break;
+                sub.sink.retain();
+                const queued = sub.sink.deliver(frame.?);
+                sub.sink.release();
+                if (queued) delivered += 1;
+            }
+        }
+        // Pattern subscriptions: scanned (glob match cannot be
+        // indexed by channel), but exact subscribers of other
+        // channels are never touched.
+        for (self.pattern_subs.items) |sub| {
+            const pattern = sub.pattern.?;
+            if (!patternMatch(pattern, channel)) continue;
             if (msg.len > sub.max_push_payload) continue;
-            // PUSH body: channel_len u16 + channel, pattern_len
-            // u16 + pattern (0 = exact), seq u64, epoch u64, payload.
-            const pattern = sub.pattern orelse "";
             const body_len = 2 + channel.len + 2 + pattern.len + 8 + 8 + msg.len;
             if (body_len > sub.max_frame_body) continue;
-            var frame: std.ArrayList(u8) = .empty;
-            defer frame.deinit(self.allocator);
-            appendReplyHeader(&frame, self.allocator, .push, 0, null, 0, @intCast(body_len)) catch continue;
-            appendInt(&frame, self.allocator, u16, @intCast(channel.len)) catch continue;
-            frame.appendSlice(self.allocator, channel) catch continue;
-            appendInt(&frame, self.allocator, u16, @intCast(pattern.len)) catch continue;
-            frame.appendSlice(self.allocator, pattern) catch continue;
-            appendInt(&frame, self.allocator, u64, seq) catch continue;
-            appendInt(&frame, self.allocator, u64, epoch) catch continue;
-            frame.appendSlice(self.allocator, msg) catch continue;
+            const frame = frameFor(&stack_frame, &heap_frame, self.allocator, channel, pattern, seq, epoch, msg) orelse continue;
             sub.sink.retain();
-            const queued = sub.sink.deliver(frame.items);
+            const queued = sub.sink.deliver(frame);
             sub.sink.release();
             if (queued) delivered += 1;
         }
-        if (delivered > 0) _ = self.pushes_total.fetchAdd(delivered, .monotonic);
+        if (delivered > 0)
+            _ = self.stats[shard % stats_shards].pushes.fetchAdd(delivered, .monotonic);
         return .{ .delivered = delivered, .seq = seq };
     }
 
     fn addSub(self: *Server, sub: *Sub) !void {
         self.mutex.lock();
         defer self.mutex.unlock();
-        try self.subs.append(self.allocator, sub);
+        if (sub.pattern != null) {
+            try self.pattern_subs.append(self.allocator, sub);
+        } else {
+            const gop = try self.exact_subs.getOrPut(sub.channel);
+            if (!gop.found_existing) {
+                gop.key_ptr.* = self.allocator.dupe(u8, sub.channel) catch |err| {
+                    _ = self.exact_subs.remove(sub.channel);
+                    return err;
+                };
+                gop.value_ptr.* = .empty;
+            }
+            gop.value_ptr.append(self.allocator, sub) catch |err| {
+                if (gop.value_ptr.items.len == 0) {
+                    const kv = self.exact_subs.fetchRemove(sub.channel).?;
+                    var list = kv.value;
+                    list.deinit(self.allocator);
+                    self.allocator.free(kv.key);
+                }
+                return err;
+            };
+        }
+        _ = self.sub_count.fetchAdd(1, .monotonic);
     }
 
-    fn removeSub(self: *Server, sub_id: u64) void {
+    fn removeSub(self: *Server, sub_id: u64, channel: []const u8, is_pattern: bool) void {
         var removed: ?*Sub = null;
         {
             self.mutex.lock();
             defer self.mutex.unlock();
-            for (self.subs.items, 0..) |sub, i| {
-                if (sub.id == sub_id) {
-                    removed = self.subs.swapRemove(i);
-                    break;
+            if (is_pattern) {
+                for (self.pattern_subs.items, 0..) |sub, i| {
+                    if (sub.id == sub_id) {
+                        removed = self.pattern_subs.swapRemove(i);
+                        break;
+                    }
+                }
+            } else if (self.exact_subs.getPtr(channel)) |bucket| {
+                for (bucket.items, 0..) |sub, i| {
+                    if (sub.id == sub_id) {
+                        removed = bucket.swapRemove(i);
+                        break;
+                    }
+                }
+                if (removed != null and bucket.items.len == 0) {
+                    const kv = self.exact_subs.fetchRemove(channel).?;
+                    var list = kv.value;
+                    list.deinit(self.allocator);
+                    self.allocator.free(kv.key);
                 }
             }
+            if (removed != null) _ = self.sub_count.fetchSub(1, .monotonic);
         }
-        if (removed) |sub| {
-            sub.sink.deactivate();
-            sub.sink.release();
-            self.allocator.free(sub.channel);
-            if (sub.pattern) |p| self.allocator.free(p);
-            self.allocator.destroy(sub);
-        }
+        if (removed) |sub| self.destroySub(sub);
     }
 
-    /// Channel names with at least one v2 subscription (exact
-    /// channels; pattern subscriptions contribute their pattern
-    /// only when it has no wildcards). Duped, caller frees.
+    /// Channel names with at least one exact v2 subscription.
+    /// Duped, caller frees. O(channels), not O(subscriptions^2).
     pub fn channelNames(self: *Server, allocator: Allocator) ![][]u8 {
         self.mutex.lock();
         defer self.mutex.unlock();
@@ -465,24 +601,16 @@ pub const Server = struct {
             for (out.items) |name| allocator.free(name);
             out.deinit(allocator);
         }
-        for (self.subs.items) |sub| {
-            if (sub.pattern != null) continue;
-            var dup = false;
-            for (out.items) |name| {
-                if (std.mem.eql(u8, name, sub.channel)) {
-                    dup = true;
-                    break;
-                }
-            }
-            if (!dup) try out.append(allocator, try allocator.dupe(u8, sub.channel));
+        try out.ensureTotalCapacity(allocator, self.exact_subs.count());
+        var it = self.exact_subs.keyIterator();
+        while (it.next()) |key| {
+            out.appendAssumeCapacity(try allocator.dupe(u8, key.*));
         }
         return out.toOwnedSlice(allocator);
     }
 
     pub fn subscriptionCount(self: *Server) usize {
-        self.mutex.lock();
-        defer self.mutex.unlock();
-        return self.subs.items.len;
+        return self.sub_count.load(.monotonic);
     }
 };
 
@@ -568,12 +696,27 @@ fn appendReplyHeader(
     if (id != null) flags |= flag_has_id;
     if (ext_tlv_len > 0) flags |= flag_has_ext;
     const ext_block_len: u32 = if (ext_tlv_len > 0) @intCast(2 + ext_tlv_len) else 0;
-    try out.append(allocator, @intFromEnum(rtype));
-    try out.append(allocator, flags);
-    try appendInt(out, allocator, u16, 0);
-    try appendInt(out, allocator, u32, body_len + ext_block_len);
-    if (id) |value| try appendInt(out, allocator, u32, value);
-    if (ext_tlv_len > 0) try appendInt(out, allocator, u16, @intCast(ext_block_len));
+    // One capacity reservation + assume-capacity writes: the old
+    // per-field checked appends paid a capacity branch (and error
+    // union) five times per reply frame on the deep-pipeline path.
+    const total = header_len + @as(usize, if (id != null) 4 else 0) +
+        @as(usize, if (ext_tlv_len > 0) 2 else 0);
+    try out.ensureUnusedCapacity(allocator, total);
+    var hdr: [14]u8 = undefined;
+    hdr[0] = @backingInt(rtype);
+    hdr[1] = flags;
+    std.mem.writeInt(u16, hdr[2..4], 0, .little);
+    std.mem.writeInt(u32, hdr[4..8], body_len + ext_block_len, .little);
+    var pos: usize = header_len;
+    if (id) |value| {
+        std.mem.writeInt(u32, hdr[pos..][0..4], value, .little);
+        pos += 4;
+    }
+    if (ext_tlv_len > 0) {
+        std.mem.writeInt(u16, hdr[pos..][0..2], @intCast(ext_block_len), .little);
+        pos += 2;
+    }
+    out.appendSliceAssumeCapacity(hdr[0..pos]);
 }
 
 fn appendReply(
@@ -584,9 +727,15 @@ fn appendReply(
     ext_tlvs: []const u8,
     body: []const u8,
 ) !void {
+    // Reserve header+ext+body once; the appends below are then
+    // infallible (appendReplyHeader's own reservation is a no-op
+    // capacity check against the space already held).
+    const header_total = header_len + @as(usize, if (id != null) 4 else 0) +
+        @as(usize, if (ext_tlvs.len > 0) 2 else 0);
+    try out.ensureUnusedCapacity(allocator, header_total + ext_tlvs.len + body.len);
     try appendReplyHeader(out, allocator, rtype, 0, id, ext_tlvs.len, @intCast(body.len));
-    if (ext_tlvs.len > 0) try out.appendSlice(allocator, ext_tlvs);
-    try out.appendSlice(allocator, body);
+    if (ext_tlvs.len > 0) out.appendSliceAssumeCapacity(ext_tlvs);
+    out.appendSliceAssumeCapacity(body);
 }
 
 fn appendTlv(list: *std.ArrayList(u8), allocator: Allocator, tlv_type: u8, value: []const u8) !void {
@@ -622,7 +771,7 @@ pub fn encodeRequest(
     if (opcode == .batch) flags |= flag_batch;
     if (ext_tlvs.len > 0) flags |= flag_has_ext;
     const ext_block_len: usize = if (ext_tlvs.len > 0) 2 + ext_tlvs.len else 0;
-    try out.append(allocator, @intFromEnum(opcode));
+    try out.append(allocator, @backingInt(opcode));
     try out.append(allocator, flags);
     try appendInt(&out, allocator, u16, @intCast(key.len));
     try appendInt(&out, allocator, u32, @intCast(ext_block_len + key.len + args.len));
@@ -775,18 +924,46 @@ pub const Conn = struct {
     auth_failures: u32 = 0,
     auth_window_start_ms: i64 = 0,
     subs: std.ArrayList(ConnSub) = .empty,
-    scratch: std.ArrayList(u8) = .empty,
-    scratch2: std.ArrayList(u8) = .empty,
+    /// This connection's reactor stats shard (worker id on the
+    /// epoll/io_uring paths; conn_id spread elsewhere).
+    stat_shard: usize = 0,
+    /// Ops executed since the last stats flush. Per-frame atomic
+    /// fetchAdd on the reactor shard was a locked RMW per frame
+    /// on the deep-pipeline path; frames now count plainly here
+    /// and flush once per feed (and before STATS reads the
+    /// total, so ops_total stays exact for the asking conn).
+    ops_pending: u64 = 0,
+    /// Writes remaining before the next WAL admission check
+    /// (applyWrite). Checking walPendingRecords() summed four
+    /// stripe atomics — each on a cache line other reactors
+    /// write per append — for every write frame. The cap is
+    /// 4M records; sampling every 256th write per connection
+    /// bounds overshoot to 255 records per active writer while
+    /// removing the cross-core loads from the fast path. Zero
+    /// means check on the next write (first write always does).
+    wal_check_countdown: u32 = 0,
+
+    fn flushOps(self: *Conn) void {
+        if (self.ops_pending == 0) return;
+        _ = self.server.stats[self.stat_shard].ops.fetchAdd(self.ops_pending, .monotonic);
+        self.ops_pending = 0;
+    }
 
     pub fn init(allocator: Allocator, server: *Server, is_tls: bool, sink_factory: ?SinkFactory) !*Conn {
+        return initWithShard(allocator, server, is_tls, sink_factory, null);
+    }
+
+    pub fn initWithShard(allocator: Allocator, server: *Server, is_tls: bool, sink_factory: ?SinkFactory, shard: ?usize) !*Conn {
         const self = try allocator.create(Conn);
+        const conn_id = server.next_conn_id.fetchAdd(1, .monotonic);
         self.* = .{
             .allocator = allocator,
             .server = server,
-            .conn_id = server.next_conn_id.fetchAdd(1, .monotonic),
+            .conn_id = conn_id,
             .is_tls = is_tls,
             .sink_factory = sink_factory,
             .principal = if (is_tls) "mtls" else "anonymous",
+            .stat_shard = (shard orelse conn_id) % stats_shards,
         };
         _ = server.conn_count.fetchAdd(1, .monotonic);
         return self;
@@ -794,13 +971,11 @@ pub const Conn = struct {
 
     pub fn deinit(self: *Conn) void {
         for (self.subs.items) |sub| {
-            self.server.removeSub(sub.sub_id);
+            self.server.removeSub(sub.sub_id, sub.channel, sub.pattern != null);
             self.allocator.free(sub.channel);
             if (sub.pattern) |p| self.allocator.free(p);
         }
         self.subs.deinit(self.allocator);
-        self.scratch.deinit(self.allocator);
-        self.scratch2.deinit(self.allocator);
         _ = self.server.conn_count.fetchSub(1, .monotonic);
         self.allocator.destroy(self);
     }
@@ -824,35 +999,41 @@ pub const Conn = struct {
 
     fn appendHelloReply(self: *Conn, out: *std.ArrayList(u8), id: ?u32) !void {
         const allocator = self.allocator;
-        var body: std.ArrayList(u8) = .empty;
-        defer body.deinit(allocator);
+        // Build directly in `out` behind a placeholder header,
+        // patched with the real body length at the end: no
+        // intermediate body allocation/copy.
+        const start = out.items.len;
+        errdefer out.shrinkRetainingCapacity(start);
+        try appendReplyHeader(out, allocator, .ok, 0, id, 0, 0);
+        const body = out;
         // Fixed part: exactly 50 bytes.
-        try appendInt(&body, allocator, u16, proto_version);
-        try appendInt(&body, allocator, u32, self.features);
-        try appendInt(&body, allocator, u32, max_key);
-        try appendInt(&body, allocator, u32, self.max_value_reply);
-        try appendInt(&body, allocator, u32, self.max_frame_to_client);
-        try appendInt(&body, allocator, u32, max_batch_ops);
-        try appendInt(&body, allocator, u32, max_inflight_frames);
-        try appendInt(&body, allocator, u32, max_inflight_bytes);
-        try appendInt(&body, allocator, u32, self.max_push_effective);
+        try appendInt(body, allocator, u16, proto_version);
+        try appendInt(body, allocator, u32, self.features);
+        try appendInt(body, allocator, u32, max_key);
+        try appendInt(body, allocator, u32, self.max_value_reply);
+        try appendInt(body, allocator, u32, self.max_frame_to_client);
+        try appendInt(body, allocator, u32, max_batch_ops);
+        try appendInt(body, allocator, u32, max_inflight_frames);
+        try appendInt(body, allocator, u32, max_inflight_bytes);
+        try appendInt(body, allocator, u32, self.max_push_effective);
         try body.append(allocator, self.server.defaultDurability());
         try body.append(allocator, self.server.maxDurability());
         try body.append(allocator, if (self.server.authRequired()) 1 else 0);
         try body.append(allocator, 0);
-        try appendInt(&body, allocator, u64, self.server.epoch);
+        try appendInt(body, allocator, u64, self.server.epoch);
         const window: u32 = if (self.features & feature_idempotency != 0)
             self.server.config.idempotency_window_ms
         else
             0;
-        try appendInt(&body, allocator, u32, window);
-        std.debug.assert(body.items.len == 50);
+        try appendInt(body, allocator, u32, window);
+        std.debug.assert(body.items.len - start - (header_len + @as(usize, if (id != null) 4 else 0)) == 50);
         // TLV area.
-        try appendTlv(&body, allocator, 0x41, self.store().node_id);
-        try appendTlv(&body, allocator, 0x42, self.server.config.server_version);
-        try appendTlvInt(&body, allocator, 0x43, u32, max_frame_body);
-        try appendTlvInt(&body, allocator, 0x44, u32, max_value);
-        try appendReply(out, allocator, .ok, id, &.{}, body.items);
+        try appendTlv(body, allocator, 0x41, self.store().node_id);
+        try appendTlv(body, allocator, 0x42, self.server.config.server_version);
+        try appendTlvInt(body, allocator, 0x43, u32, max_frame_body);
+        try appendTlvInt(body, allocator, 0x44, u32, max_value);
+        const header_len_total = header_len + @as(usize, if (id != null) 4 else 0);
+        std.mem.writeInt(u32, out.items[start + 4 ..][0..4], @intCast(out.items.len - start - header_len_total), .little);
     }
 
     /// Feed received bytes. Executes every complete frame in
@@ -870,8 +1051,10 @@ pub const Conn = struct {
     /// this call (epoll's per-connection round budget). The
     /// remainder stays unconsumed; the transport re-feeds it.
     pub fn feedLimited(self: *Conn, data: []const u8, out: *std.ArrayList(u8), receipt_ms: i64, frame_cap: usize) !FeedResult {
+        defer self.flushOps();
         var result = FeedResult{};
         var pos: usize = 0;
+        const out_start = out.items.len;
         while (pos < data.len and result.frames < frame_cap) {
             const rest = data[pos..];
             if (rest.len < header_len) break;
@@ -889,6 +1072,14 @@ pub const Conn = struct {
                 result.consumed = data.len;
                 return result;
             }
+            // HELLO cap from the header alone: reject before the
+            // transport buffers an oversized pre-auth body.
+            if (rest[0] == @backingInt(Op.hello) and body_len > max_hello_body) {
+                try self.appendError(out, if (has_id and rest.len >= 12) readInt(u32, rest[8..]) else null, .too_large, .not_executed, false, "HELLO body too large", null, &.{}, &.{});
+                result.close_after_send = true;
+                result.consumed = data.len;
+                return result;
+            }
             const total = header_len + @as(usize, if (has_id) 4 else 0) + body_len;
             if (rest.len < total) break; // incomplete frame: wait
             const outcome = try self.executeFrame(rest[0..total], out, receipt_ms, .{});
@@ -901,6 +1092,15 @@ pub const Conn = struct {
                 result.consumed = data.len;
                 return result;
             }
+            // Reply-growth bound: with adaptive per-connection
+            // caps up to 1024 frames, a pipeline of large-value
+            // GETs could otherwise grow the reply slab by
+            // megabytes inside one feed before the transport's
+            // backpressure check runs. Stop at 64 KiB of new
+            // replies (one frame may overshoot); the remainder
+            // stays unconsumed and the transport re-feeds it
+            // after sending. Small-op pipelines never hit this.
+            if (out.items.len - out_start >= 64 * 1024) break;
         }
         result.consumed = pos;
         return result;
@@ -925,16 +1125,42 @@ pub const Conn = struct {
         detail_tlvs: []const u8,
         ext_tlvs: []const u8,
     ) !void {
-        _ = self.server.errors_total.fetchAdd(1, .monotonic);
+        _ = self.server.stats[self.stat_shard].errors.fetchAdd(1, .monotonic);
         const allocator = self.allocator;
+        // Stack path: detail (caller TLVs + trace) and body
+        // (fixed 6 + detail + <=512 B message) fit for every
+        // error except MSET's large bitmap detail, which keeps
+        // the heap path below.
+        const msg0 = message[0..@min(message.len, 512)];
+        const detail_len = detail_tlvs.len + @as(usize, if (trace_id != null) 19 else 0);
+        if (detail_len <= 1024) {
+            var detail_buf: [1024]u8 = undefined;
+            @memcpy(detail_buf[0..detail_tlvs.len], detail_tlvs);
+            var dlen = detail_tlvs.len;
+            if (trace_id) |trace| {
+                detail_buf[dlen] = 0x07;
+                std.mem.writeInt(u16, detail_buf[dlen + 1 ..][0..2], 16, .little);
+                @memcpy(detail_buf[dlen + 3 ..][0..16], &trace);
+                dlen += 19;
+            }
+            var body_buf: [6 + 1024 + 512]u8 = undefined;
+            std.mem.writeInt(u16, body_buf[0..2], @backingInt(code), .little);
+            body_buf[2] = @backingInt(state);
+            body_buf[3] = if (retryable) 1 else 0;
+            std.mem.writeInt(u16, body_buf[4..6], @intCast(dlen), .little);
+            @memcpy(body_buf[6..][0..dlen], detail_buf[0..dlen]);
+            @memcpy(body_buf[6 + dlen ..][0..msg0.len], msg0);
+            try appendReply(out, allocator, .err, id, ext_tlvs, body_buf[0 .. 6 + dlen + msg0.len]);
+            return;
+        }
         var detail: std.ArrayList(u8) = .empty;
         defer detail.deinit(allocator);
         try detail.appendSlice(allocator, detail_tlvs);
         if (trace_id) |trace| try appendTlv(&detail, allocator, 0x07, &trace);
         var body: std.ArrayList(u8) = .empty;
         defer body.deinit(allocator);
-        try appendInt(&body, allocator, u16, @intFromEnum(code));
-        try body.append(allocator, @intFromEnum(state));
+        try appendInt(&body, allocator, u16, @backingInt(code));
+        try body.append(allocator, @backingInt(state));
         try body.append(allocator, if (retryable) 1 else 0);
         try appendInt(&body, allocator, u16, @intCast(detail.items.len));
         try body.appendSlice(allocator, detail.items);
@@ -985,19 +1211,25 @@ pub const Conn = struct {
         state: ExecState,
     ) !Outcome {
         if (!frame.quiet) {
-            var detail: std.ArrayList(u8) = .empty;
-            defer detail.deinit(self.allocator);
-            try appendTlv(&detail, self.allocator, 0x03, limit_name);
-            try appendTlvInt(&detail, self.allocator, 0x04, u64, limit_value);
-            try self.appendError(out, frame.id, .too_large, state, false, "too large", frame.ext.trace_id, detail.items, &.{});
+            var detail_buf: [160]u8 = undefined;
+            std.debug.assert(limit_name.len + 14 <= detail_buf.len);
+            detail_buf[0] = 0x03;
+            std.mem.writeInt(u16, detail_buf[1..3], @intCast(limit_name.len), .little);
+            @memcpy(detail_buf[3..][0..limit_name.len], limit_name);
+            var pos = 3 + limit_name.len;
+            detail_buf[pos] = 0x04;
+            std.mem.writeInt(u16, detail_buf[pos + 1 ..][0..2], 8, .little);
+            std.mem.writeInt(u64, detail_buf[pos + 3 ..][0..8], limit_value, .little);
+            pos += 11;
+            try self.appendError(out, frame.id, .too_large, state, false, "too large", frame.ext.trace_id, detail_buf[0..pos], &.{});
         }
         return .{};
     }
 
     fn executeFrame(self: *Conn, bytes: []const u8, out: *std.ArrayList(u8), receipt_ms: i64, ctx: ExecCtx) anyerror!Outcome {
         const allocator = self.allocator;
-        _ = self.server.ops_total.fetchAdd(1, .monotonic);
-        const opcode: Op = @enumFromInt(bytes[0]);
+        self.ops_pending += 1;
+        const opcode: Op = @fromBackingInt(@intCast(bytes[0]));
         const flags = bytes[1];
         const key_len = readInt(u16, bytes[2..]);
         const body_len = readInt(u32, bytes[4..]);
@@ -1113,12 +1345,17 @@ pub const Conn = struct {
             return self.failGate(out, frame, .malformed, .not_executed, false, "extension illegal for this opcode");
 
         // Deadline: expired while queued = NOT_EXECUTED drop.
-        const now_ms = sys.milliNow();
+        // The clock is read only when a deadline actually
+        // applies: the unconditional clock_gettime per frame
+        // was pure overhead for the common no-extension frame.
         var deadline_remaining: ?i64 = null;
-        if (frame.ext.deadline_ms) |ms| deadline_remaining = @as(i64, ms) - (now_ms - receipt_ms);
-        if (ctx.outer_deadline_ms) |outer| {
-            const remaining = outer - (now_ms - receipt_ms);
-            deadline_remaining = if (deadline_remaining) |own| @min(own, remaining) else remaining;
+        if (frame.ext.deadline_ms != null or ctx.outer_deadline_ms != null) {
+            const now_ms = sys.milliNow();
+            if (frame.ext.deadline_ms) |ms| deadline_remaining = @as(i64, ms) - (now_ms - receipt_ms);
+            if (ctx.outer_deadline_ms) |outer| {
+                const remaining = outer - (now_ms - receipt_ms);
+                deadline_remaining = if (deadline_remaining) |own| @min(own, remaining) else remaining;
+            }
         }
         if (deadline_remaining) |remaining| {
             if (remaining <= 0)
@@ -1147,6 +1384,10 @@ pub const Conn = struct {
         }
         if (body.len < 40) {
             try self.appendError(out, frame.id, .malformed, .not_executed, false, "HELLO body too short", null, &.{}, &.{});
+            return .{ .close = true };
+        }
+        if (body.len > max_hello_body) {
+            try self.appendError(out, frame.id, .too_large, .not_executed, false, "HELLO body too large", null, &.{}, &.{});
             return .{ .close = true };
         }
         const proto_min = readInt(u16, body[0..]);
@@ -1225,44 +1466,83 @@ pub const Conn = struct {
         return @max(requested, 2);
     }
 
-    fn writeExtTlvs(self: *Conn, requested: u8, deduped: bool, list: *std.ArrayList(u8)) !void {
+    /// Write-reply extension TLVs into a caller stack buffer
+    /// (durability + deduped, 4 B each): no allocation per write.
+    fn writeExtTlvs(self: *Conn, requested: u8, deduped: bool, buf: *[8]u8) []u8 {
+        var pos: usize = 0;
         if (self.features & feature_durability != 0) {
-            try appendTlv(list, self.allocator, 0x41, &.{self.achievedDurability(requested)});
+            buf[pos] = 0x41;
+            std.mem.writeInt(u16, buf[pos + 1 ..][0..2], 1, .little);
+            buf[pos + 3] = self.achievedDurability(requested);
+            pos += 4;
         }
         if (deduped) {
-            try appendTlv(list, self.allocator, 0x43, &.{1});
+            buf[pos] = 0x43;
+            std.mem.writeInt(u16, buf[pos + 1 ..][0..2], 1, .little);
+            buf[pos + 3] = 1;
+            pos += 4;
         }
+        return buf[0..pos];
+    }
+
+    /// Prepared small reply frame: header + optional id + ext
+    /// block + <=8-byte body built in one stack buffer and
+    /// appended with a single appendSlice. OK/INT/BOOL are the
+    /// write/read reply shapes of the deep-pipeline cycle; the
+    /// generic appendReply path paid several checked appends
+    /// for what is at most 30 fixed bytes.
+    fn replySmall(
+        self: *Conn,
+        frame: Frame,
+        out: *std.ArrayList(u8),
+        rtype: ReplyType,
+        body: []const u8,
+        requested: ?u8,
+        deduped: bool,
+    ) !void {
+        var ext_buf: [8]u8 = undefined;
+        const ext = if (requested) |level| self.writeExtTlvs(level, deduped, &ext_buf) else ext_buf[0..0];
+        var buf: [40]u8 = undefined;
+        var flags: u8 = 0;
+        if (frame.id != null) flags |= flag_has_id;
+        if (ext.len > 0) flags |= flag_has_ext;
+        const ext_block_len: usize = if (ext.len > 0) 2 + ext.len else 0;
+        buf[0] = @backingInt(rtype);
+        buf[1] = flags;
+        std.mem.writeInt(u16, buf[2..4], 0, .little);
+        std.mem.writeInt(u32, buf[4..8], @intCast(ext_block_len + body.len), .little);
+        var pos: usize = header_len;
+        if (frame.id) |id| {
+            std.mem.writeInt(u32, buf[pos..][0..4], id, .little);
+            pos += 4;
+        }
+        if (ext.len > 0) {
+            std.mem.writeInt(u16, buf[pos..][0..2], @intCast(ext_block_len), .little);
+            pos += 2;
+            @memcpy(buf[pos..][0..ext.len], ext);
+            pos += ext.len;
+        }
+        @memcpy(buf[pos..][0..body.len], body);
+        pos += body.len;
+        try out.appendSlice(self.allocator, buf[0..pos]);
     }
 
     fn replyOk(self: *Conn, frame: Frame, out: *std.ArrayList(u8), requested: u8, deduped: bool) !Outcome {
-        if (!frame.quiet) {
-            var ext: std.ArrayList(u8) = .empty;
-            defer ext.deinit(self.allocator);
-            try self.writeExtTlvs(requested, deduped, &ext);
-            try appendReply(out, self.allocator, .ok, frame.id, ext.items, &.{});
-        }
+        if (!frame.quiet) try self.replySmall(frame, out, .ok, &.{}, requested, deduped);
         return .{ .durability = requested, .wrote_wal = true };
     }
 
     fn replyInt(self: *Conn, frame: Frame, out: *std.ArrayList(u8), value: i64, requested: ?u8, deduped: bool) !Outcome {
         if (!frame.quiet) {
-            var ext: std.ArrayList(u8) = .empty;
-            defer ext.deinit(self.allocator);
-            if (requested) |level| try self.writeExtTlvs(level, deduped, &ext);
             var body: [8]u8 = undefined;
             std.mem.writeInt(i64, &body, value, .little);
-            try appendReply(out, self.allocator, .int, frame.id, ext.items, &body);
+            try self.replySmall(frame, out, .int, &body, requested, deduped);
         }
         return .{ .durability = requested orelse 0, .wrote_wal = requested != null };
     }
 
     fn replyBool(self: *Conn, frame: Frame, out: *std.ArrayList(u8), value: bool, requested: ?u8, deduped: bool) !Outcome {
-        if (!frame.quiet) {
-            var ext: std.ArrayList(u8) = .empty;
-            defer ext.deinit(self.allocator);
-            if (requested) |level| try self.writeExtTlvs(level, deduped, &ext);
-            try appendReply(out, self.allocator, .boolean, frame.id, ext.items, &.{if (value) 1 else 0});
-        }
+        if (!frame.quiet) try self.replySmall(frame, out, .boolean, &.{if (value) 1 else 0}, requested, deduped);
         return .{ .durability = requested orelse 0, .wrote_wal = requested != null };
     }
 
@@ -1311,7 +1591,7 @@ pub const Conn = struct {
         // Fingerprint: SHA-256 over opcode + key + args +
         // effective durability, truncated to 16 bytes (spec 18).
         var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-        hasher.update(&.{@intFromEnum(frame.opcode)});
+        hasher.update(&.{@backingInt(frame.opcode)});
         hasher.update(frame.key_args);
         hasher.update(&.{requested});
         var digest: [32]u8 = undefined;
@@ -1337,9 +1617,16 @@ pub const Conn = struct {
         requested: u8,
         err_outcome: *Outcome,
     ) !?kv_mod.Store.BinResult {
-        if (self.store().walPendingRecords() > wal_pending_cap) {
-            err_outcome.* = try self.fail(out, frame, .overloaded, .not_executed, true, "wal queue full");
-            return null;
+        if (self.wal_check_countdown == 0) {
+            if (self.store().walPendingRecords() > wal_pending_cap) {
+                // Stay at zero: the next write re-checks, so
+                // shedding lifts as soon as the WAL drains.
+                err_outcome.* = try self.fail(out, frame, .overloaded, .not_executed, true, "wal queue full");
+                return null;
+            }
+            self.wal_check_countdown = 255;
+        } else {
+            self.wal_check_countdown -= 1;
         }
         const result = self.store().applyBin(op, self.idemRequest(frame, requested)) catch |err| switch (err) {
             error.Overflow => {
@@ -1423,13 +1710,32 @@ pub const Conn = struct {
             .get => {
                 if (try self.checkKey(frame, out)) |o| return o;
                 if (try self.checkNoArgs(frame, out)) |o| return o;
-                self.scratch.clearRetainingCapacity();
-                const found = try kv_store.appendValueInto(frame.key, &self.scratch);
+                // Value appends directly behind a placeholder
+                // header in `out`: one copy (store -> reply), no
+                // per-connection scratch buffer retained.
+                const start = out.items.len;
+                try appendReplyHeader(out, allocator, .value, 0, frame.id, 0, 0);
+                const header_total = header_len + @as(usize, if (frame.id != null) 4 else 0);
+                const found = kv_store.appendValueIntoHashAlloc(frame.key, kv_mod.Store.keyHash(frame.key), out, allocator) catch |err| {
+                    out.shrinkRetainingCapacity(start);
+                    return err;
+                };
                 if (!found) {
+                    out.shrinkRetainingCapacity(start);
                     try appendReply(out, allocator, .null, frame.id, &.{}, &.{});
                     return .{};
                 }
-                return self.replyValue(frame, out, self.scratch.items);
+                const value_len = out.items.len - start - header_total;
+                if (value_len > self.max_value_reply) {
+                    out.shrinkRetainingCapacity(start);
+                    return self.failLimit(out, frame, "max_value", self.max_value_reply, .executed_failed);
+                }
+                if (value_len > self.max_frame_to_client) {
+                    out.shrinkRetainingCapacity(start);
+                    return self.failLimit(out, frame, "max_frame_body", self.max_frame_to_client, .executed_failed);
+                }
+                std.mem.writeInt(u32, out.items[start + 4 ..][0..4], @intCast(value_len), .little);
+                return .{};
             },
             .set, .setex => {
                 if (try self.checkKey(frame, out)) |o| return o;
@@ -1508,7 +1814,10 @@ pub const Conn = struct {
                 const member = memberArg(member_frame) orelse
                     return self.fail(out, frame, .malformed, .not_executed, false, "member must be u16 len + bytes");
                 if (frame.opcode == .hasset) {
-                    return self.replyBool(frame, out, kv_store.hasSet(frame.key, member), null, false);
+                    return self.replyBool(frame, out, blk: {
+                        const h = kv_mod.Store.keyHash(frame.key);
+                        break :blk kv_store.hasSetShard(kv_store.shardForHash(h), frame.key, h, member);
+                    }, null, false);
                 }
                 var err_outcome: Outcome = .{};
                 const op: kv_mod.Store.BinOp = if (frame.opcode == .delset)
@@ -1521,7 +1830,10 @@ pub const Conn = struct {
             .card => {
                 if (try self.checkKey(frame, out)) |o| return o;
                 if (try self.checkNoArgs(frame, out)) |o| return o;
-                return self.replyInt(frame, out, kv_store.card(frame.key), null, false);
+                return self.replyInt(frame, out, blk: {
+                    const h = kv_mod.Store.keyHash(frame.key);
+                    break :blk kv_store.cardShard(kv_store.shardForHash(h), frame.key, h);
+                }, null, false);
             },
             .members => {
                 if (try self.checkKey(frame, out)) |o| return o;
@@ -1544,7 +1856,7 @@ pub const Conn = struct {
             .ttl => {
                 if (try self.checkKey(frame, out)) |o| return o;
                 if (try self.checkNoArgs(frame, out)) |o| return o;
-                return self.replyInt(frame, out, kv_store.ttlMs(frame.key), null, false);
+                return self.replyInt(frame, out, kv_store.ttlMsHash(frame.key, kv_mod.Store.keyHash(frame.key)), null, false);
             },
             .publish => return self.executePublish(frame, out),
             .subscribe, .psubscribe => return self.executeSubscribe(frame, out),
@@ -1649,12 +1961,34 @@ pub const Conn = struct {
                 }
             }
         }
-        // Execute in envelope order; per-op errors are slots, the
-        // batch continues. QUIET sub-ops produce no slot.
-        var slots: std.ArrayList(u8) = .empty;
-        defer slots.deinit(allocator);
-        var slot_starts: std.ArrayList(usize) = .empty;
-        defer slot_starts.deinit(allocator);
+        // Execute in envelope order directly into `out` behind a
+        // placeholder BATCH_REPLY header (write combining: slots
+        // land once, in their final position). The old path built
+        // slots in a heap list, tracked starts in a second heap
+        // list, then copied every slot into `out` — three
+        // allocations and an extra copy per batch, which made
+        // batch1000 slower than pipeline1000 server-side.
+        // Per-op errors are slots, the batch continues. QUIET
+        // sub-ops produce no slot.
+        const cap: usize = self.max_frame_to_client;
+        const want_ext = self.features & feature_durability != 0;
+        // Reserve the durability ext block (2 + 4) up front; it
+        // is only emitted when a sub-op actually wrote WAL, in
+        // which case the placeholder is patched in place. A
+        // read-only batch shifts slots left over the reserve.
+        const ext_reserve: usize = if (want_ext) 6 else 0;
+        const batch_start = out.items.len;
+        try appendReplyHeader(out, allocator, .batch_reply, 0, frame.id, if (want_ext) 4 else 0, 0);
+        if (want_ext) try out.appendSlice(allocator, &.{ 0, 0, 0, 0 });
+        const slots_start = out.items.len;
+        // Slot starts (relative to slots_start) are needed only
+        // if the reply must be repacked under the frame cap;
+        // stack storage covers batches up to 1024 slots with no
+        // allocation, heap only beyond that.
+        var stack_starts: [1024]usize = undefined;
+        var heap_starts: std.ArrayList(usize) = .empty;
+        defer heap_starts.deinit(allocator);
+        var slot_count: usize = 0;
         var outcome = Outcome{ .durability = requested };
         var pos: usize = 0;
         while (pos < subs_bytes.len) {
@@ -1664,73 +1998,103 @@ pub const Conn = struct {
                 @as(usize, if (sub_flags & flag_has_id != 0) 4 else 0) + sub_body_len;
             const sub_bytes = subs_bytes[pos..][0..sub_total];
             pos += sub_total;
-            const before = slots.items.len;
-            const sub_outcome = try self.executeFrame(sub_bytes, &slots, receipt_ms, .{
+            const before = out.items.len;
+            const sub_outcome = try self.executeFrame(sub_bytes, out, receipt_ms, .{
                 .in_batch = true,
                 .outer_durability = frame.ext.durability,
                 .outer_deadline_ms = if (frame.ext.deadline_ms) |ms| @as(i64, ms) else null,
             });
-            if (slots.items.len > before) try slot_starts.append(allocator, before);
+            if (out.items.len > before) {
+                if (slot_count < stack_starts.len) {
+                    stack_starts[slot_count] = before - slots_start;
+                } else {
+                    if (heap_starts.items.len == 0)
+                        try heap_starts.appendSlice(allocator, stack_starts[0..slot_count]);
+                    try heap_starts.append(allocator, before - slots_start);
+                }
+                slot_count += 1;
+            }
             outcome.durability = @max(outcome.durability, sub_outcome.durability);
             outcome.wrote_wal = outcome.wrote_wal or sub_outcome.wrote_wal;
             // A sub-op never closes the connection by itself
             // (QUIT/HELLO are illegal-in-batch slots); framing was
             // pre-validated above.
         }
-        // Pack slots into BATCH_REPLY frames under the negotiated
-        // server->client cap, MORE flag on all but the last. A
-        // single slot larger than the cap is replaced by an ERROR
-        // TOO_LARGE slot (reads/collections only in practice).
-        var ext: std.ArrayList(u8) = .empty;
-        defer ext.deinit(allocator);
-        if (self.features & feature_durability != 0 and outcome.wrote_wal) {
-            try appendTlv(&ext, allocator, 0x41, &.{self.achievedDurability(outcome.durability)});
-        }
-        const cap: usize = self.max_frame_to_client;
-        const ext_block: usize = if (ext.items.len > 0) 2 + ext.items.len else 0;
-        var index: usize = 0;
-        if (slot_starts.items.len == 0) {
-            try appendReplyHeader(out, allocator, .batch_reply, 0, frame.id, ext.items.len, 0);
-            if (ext.items.len > 0) try out.appendSlice(allocator, ext.items);
+        const slots_len = out.items.len - slots_start;
+        const emit_ext = want_ext and outcome.wrote_wal;
+        const ext_block: usize = if (emit_ext) ext_reserve else 0;
+        if (ext_block + slots_len <= cap) {
+            // Common case: one BATCH_REPLY, patch the placeholder.
+            if (want_ext and !emit_ext) {
+                // Drop the reserved ext block: shift slots left.
+                std.mem.copyForwards(u8, out.items[slots_start - ext_reserve ..][0..slots_len], out.items[slots_start..][0..slots_len]);
+                out.shrinkRetainingCapacity(out.items.len - ext_reserve);
+            }
+            const hdr = out.items[batch_start..];
+            hdr[1] = if (frame.id != null) flag_has_id else 0;
+            if (emit_ext) hdr[1] |= flag_has_ext;
+            std.mem.writeInt(u32, hdr[4..8], @intCast(ext_block + slots_len), .little);
+            if (emit_ext) {
+                const ext_pos = header_len + @as(usize, if (frame.id != null) 4 else 0);
+                std.mem.writeInt(u16, hdr[ext_pos..][0..2], 6, .little);
+                hdr[ext_pos + 2] = 0x41;
+                std.mem.writeInt(u16, hdr[ext_pos + 3 ..][0..2], 1, .little);
+                hdr[ext_pos + 5] = self.achievedDurability(outcome.durability);
+            }
             return outcome;
         }
-        while (index < slot_starts.items.len) {
-            // Measure this chunk.
+        // Rare repack: reply exceeds the negotiated frame cap.
+        // Move slots aside and re-emit chunked BATCH_REPLY frames
+        // (MORE on all but last; a single oversized slot becomes
+        // an ERROR TOO_LARGE slot), exactly as before.
+        const slot_starts: []const usize = if (heap_starts.items.len > 0) heap_starts.items else stack_starts[0..slot_count];
+        const slots = try allocator.dupe(u8, out.items[slots_start..]);
+        defer allocator.free(slots);
+        out.shrinkRetainingCapacity(batch_start);
+        var ext_buf: [4]u8 = undefined;
+        var ext: []const u8 = &.{};
+        if (emit_ext) {
+            ext_buf[0] = 0x41;
+            std.mem.writeInt(u16, ext_buf[1..3], 1, .little);
+            ext_buf[3] = self.achievedDurability(outcome.durability);
+            ext = ext_buf[0..4];
+        }
+        var index: usize = 0;
+        while (index < slot_starts.len) {
             var chunk_len: usize = 0;
             var chunk_end = index;
-            while (chunk_end < slot_starts.items.len) {
-                const start = slot_starts.items[chunk_end];
-                const end = if (chunk_end + 1 < slot_starts.items.len)
-                    slot_starts.items[chunk_end + 1]
+            while (chunk_end < slot_starts.len) {
+                const start = slot_starts[chunk_end];
+                const end = if (chunk_end + 1 < slot_starts.len)
+                    slot_starts[chunk_end + 1]
                 else
-                    slots.items.len;
+                    slots.len;
                 const slot_len = end - start;
                 if (chunk_len > 0 and ext_block + chunk_len + slot_len > cap) break;
                 chunk_len += slot_len;
                 chunk_end += 1;
                 if (ext_block + chunk_len > cap) break; // single oversized slot
             }
-            const is_last = chunk_end >= slot_starts.items.len;
+            const is_last = chunk_end >= slot_starts.len;
             const more_flag: u8 = if (is_last) 0 else 1 << 2;
             if (ext_block + chunk_len > cap) {
-                // Replace the oversized slot with ERROR TOO_LARGE.
-                const start = slot_starts.items[index];
+                const start = slot_starts[index];
                 const sub_id: ?u32 = blk: {
-                    const slot_flags = slots.items[start + 1];
-                    if (slot_flags & flag_has_id != 0) break :blk readInt(u32, slots.items[start + 8 ..]);
+                    const slot_flags = slots[start + 1];
+                    if (slot_flags & flag_has_id != 0) break :blk readInt(u32, slots[start + 8 ..]);
                     break :blk null;
                 };
                 var replacement: std.ArrayList(u8) = .empty;
                 defer replacement.deinit(allocator);
                 try self.appendError(&replacement, sub_id, .too_large, .executed_failed, false, "reply too large", null, &.{}, &.{});
-                try appendReplyHeader(out, allocator, .batch_reply, more_flag, frame.id, ext.items.len, @intCast(replacement.items.len));
-                if (ext.items.len > 0) try out.appendSlice(allocator, ext.items);
+                try appendReplyHeader(out, allocator, .batch_reply, more_flag, frame.id, ext.len, @intCast(replacement.items.len));
+                if (ext.len > 0) try out.appendSlice(allocator, ext);
                 try out.appendSlice(allocator, replacement.items);
             } else {
-                const start = slot_starts.items[index];
-                try appendReplyHeader(out, allocator, .batch_reply, more_flag, frame.id, ext.items.len, @intCast(chunk_len));
-                if (ext.items.len > 0) try out.appendSlice(allocator, ext.items);
-                try out.appendSlice(allocator, slots.items[start..][0..chunk_len]);
+                const start = slot_starts[index];
+                try appendReplyHeader(out, allocator, .batch_reply, more_flag, frame.id, ext.len, @intCast(chunk_len));
+                if (ext.len > 0) try out.appendSlice(allocator, ext);
+                try out.appendSlice(allocator, slots[start..][0..chunk_len]);
             }
             index = chunk_end;
         }
@@ -1741,7 +2105,7 @@ pub const Conn = struct {
         if (try self.checkKey(frame, out)) |o| return o;
         if (frame.args.len > self.max_push_effective)
             return self.failLimit(out, frame, "max_push_payload", self.max_push_effective, .not_executed);
-        var delivered = self.server.deliverPush(frame.key, frame.args);
+        var delivered = self.server.deliverPushFrom(frame.key, frame.args, self.stat_shard);
         // v1 subscribers on the same node, when the message fits
         // the v1 line format (printable token). Binary/oversized
         // messages are v2-only; the count says so honestly.
@@ -1805,11 +2169,17 @@ pub const Conn = struct {
             self.allocator.destroy(sub);
             return self.fail(out, frame, .internal, .not_executed, false, "internal error");
         };
-        const conn_channel = self.allocator.dupe(u8, frame.key) catch
+        // Roll back the registry entry on any failure below:
+        // a registered sub with no ConnSub would leak and keep
+        // delivering to a sink nobody unsubscribes.
+        const conn_channel = self.allocator.dupe(u8, frame.key) catch {
+            self.server.removeSub(sub.id, frame.key, is_pattern);
             return self.fail(out, frame, .internal, .not_executed, false, "internal error");
+        };
         const conn_pattern: ?[]u8 = if (is_pattern)
             self.allocator.dupe(u8, frame.key) catch {
                 self.allocator.free(conn_channel);
+                self.server.removeSub(sub.id, frame.key, is_pattern);
                 return self.fail(out, frame, .internal, .not_executed, false, "internal error");
             }
         else
@@ -1821,6 +2191,7 @@ pub const Conn = struct {
         }) catch {
             self.allocator.free(conn_channel);
             if (conn_pattern) |p| self.allocator.free(p);
+            self.server.removeSub(sub.id, frame.key, is_pattern);
             return self.fail(out, frame, .internal, .not_executed, false, "internal error");
         };
         // Ack precedes any PUSH for this subscription: the sub is
@@ -1840,7 +2211,7 @@ pub const Conn = struct {
             const sub = self.subs.items[i];
             if (frame.key.len == 0 or std.mem.eql(u8, sub.channel, frame.key)) {
                 _ = self.subs.swapRemove(i);
-                self.server.removeSub(sub.sub_id);
+                self.server.removeSub(sub.sub_id, sub.channel, sub.pattern != null);
                 self.allocator.free(sub.channel);
                 if (sub.pattern) |p| self.allocator.free(p);
             } else {
@@ -1978,6 +2349,7 @@ pub const Conn = struct {
     }
 
     fn executeStats(self: *Conn, frame: Frame, out: *std.ArrayList(u8)) !Outcome {
+        self.flushOps();
         if (try self.checkNoKey(frame, out)) |o| return o;
         if (try self.checkNoArgs(frame, out)) |o| return o;
         const allocator = self.allocator;
@@ -2009,9 +2381,9 @@ pub const Conn = struct {
         try int_entry(&body, allocator, "uptime_ms", sys.milliNow() - self.server.started_ms, &count);
         try int_entry(&body, allocator, "connections", @intCast(self.server.conn_count.load(.monotonic)), &count);
         try int_entry(&body, allocator, "subscriptions", @intCast(self.server.subscriptionCount()), &count);
-        try int_entry(&body, allocator, "ops_total", @intCast(self.server.ops_total.load(.monotonic)), &count);
-        try int_entry(&body, allocator, "errors_total", @intCast(self.server.errors_total.load(.monotonic)), &count);
-        try int_entry(&body, allocator, "pushes_total", @intCast(self.server.pushes_total.load(.monotonic)), &count);
+        try int_entry(&body, allocator, "ops_total", @intCast(self.server.opsTotal()), &count);
+        try int_entry(&body, allocator, "errors_total", @intCast(self.server.errorsTotal()), &count);
+        try int_entry(&body, allocator, "pushes_total", @intCast(self.server.pushesTotal()), &count);
         try int_entry(&body, allocator, "wal_pending_records", @intCast(self.store().walPendingRecords()), &count);
         try int_entry(&body, allocator, "idempotency_records", @intCast(self.store().idemCount()), &count);
         try int_entry(&body, allocator, "default_durability", self.server.defaultDurability(), &count);
@@ -2059,13 +2431,29 @@ pub const Conn = struct {
                 const field = memberArg(frame) orelse
                     return self.fail(out, frame, .malformed, .not_executed, false, "field must be u16 len + bytes");
                 if (frame.opcode == .hget) {
-                    const value = try kv_store.hget(frame.key, field, allocator);
-                    defer if (value) |v| allocator.free(v);
-                    if (value == null) {
+                    const start = out.items.len;
+                    try appendReplyHeader(out, allocator, .value, 0, frame.id, 0, 0);
+                    const header_total = header_len + @as(usize, if (frame.id != null) 4 else 0);
+                    const found = kv_store.hgetAppendInto(frame.key, field, out, allocator) catch |err| {
+                        out.shrinkRetainingCapacity(start);
+                        return err;
+                    };
+                    if (!found) {
+                        out.shrinkRetainingCapacity(start);
                         try appendReply(out, allocator, .null, frame.id, &.{}, &.{});
                         return .{};
                     }
-                    return self.replyValue(frame, out, value.?);
+                    const value_len = out.items.len - start - header_total;
+                    if (value_len > self.max_value_reply) {
+                        out.shrinkRetainingCapacity(start);
+                        return self.failLimit(out, frame, "max_value", self.max_value_reply, .executed_failed);
+                    }
+                    if (value_len > self.max_frame_to_client) {
+                        out.shrinkRetainingCapacity(start);
+                        return self.failLimit(out, frame, "max_frame_body", self.max_frame_to_client, .executed_failed);
+                    }
+                    std.mem.writeInt(u32, out.items[start + 4 ..][0..4], @intCast(value_len), .little);
+                    return .{};
                 }
                 var err_outcome: Outcome = .{};
                 const result = (try self.applyWrite(frame, out, .{ .hdel = .{
@@ -2120,9 +2508,8 @@ pub const Conn = struct {
         const count = readInt(u32, frame.args);
         if (count == 0 or count > 10000)
             return self.fail(out, frame, .malformed, .not_executed, false, "count must be 1..10000");
-        // Whole-request validation before any read.
-        var keys: std.ArrayList([]const u8) = .empty;
-        defer keys.deinit(allocator);
+        // Whole-request validation before any read. Two passes
+        // over the frame bytes instead of a heap key list.
         var pos: usize = 4;
         for (0..count) |_| {
             if (frame.args.len - pos < 2)
@@ -2131,28 +2518,42 @@ pub const Conn = struct {
             pos += 2;
             if (klen == 0 or klen > max_key or klen > frame.args.len - pos)
                 return self.fail(out, frame, .malformed, .not_executed, false, "MGET key invalid");
-            try keys.append(allocator, frame.args[pos..][0..klen]);
             pos += klen;
         }
         if (pos != frame.args.len)
             return self.fail(out, frame, .malformed, .not_executed, false, "MGET keys do not tile body");
-        var body: std.ArrayList(u8) = .empty;
-        defer body.deinit(allocator);
-        try appendInt(&body, allocator, u32, count);
-        for (keys.items) |key| {
-            self.scratch.clearRetainingCapacity();
-            const found = try self.store().appendValueInto(key, &self.scratch);
-            if (!found) {
-                try appendArrayElement(&body, allocator, 0, &.{});
-            } else {
-                if (self.scratch.items.len > self.max_value_reply)
+        // Reply built directly in `out` behind a placeholder
+        // header; values append in place (no scratch copy).
+        const start = out.items.len;
+        errdefer out.shrinkRetainingCapacity(start);
+        try appendReplyHeader(out, allocator, .array, 0, frame.id, 0, 0);
+        const header_total = header_len + @as(usize, if (frame.id != null) 4 else 0);
+        try appendInt(out, allocator, u32, count);
+        pos = 4;
+        for (0..count) |_| {
+            const klen = readInt(u16, frame.args[pos..]);
+            pos += 2;
+            const key = frame.args[pos..][0..klen];
+            pos += klen;
+            const elem_start = out.items.len;
+            try out.append(allocator, 0);
+            try appendInt(out, allocator, u32, 0);
+            const found = try self.store().appendValueIntoAlloc(key, out, allocator);
+            if (found) {
+                const value_len = out.items.len - elem_start - 5;
+                if (value_len > self.max_value_reply) {
+                    out.shrinkRetainingCapacity(start);
                     return self.failLimit(out, frame, "max_value", self.max_value_reply, .executed_failed);
-                try appendArrayElement(&body, allocator, 1, self.scratch.items);
+                }
+                out.items[elem_start] = 1;
+                std.mem.writeInt(u32, out.items[elem_start + 1 ..][0..4], @intCast(value_len), .little);
             }
-            if (body.items.len > self.max_frame_to_client)
+            if (out.items.len - start - header_total > self.max_frame_to_client) {
+                out.shrinkRetainingCapacity(start);
                 return self.failLimit(out, frame, "max_frame_body", self.max_frame_to_client, .executed_failed);
+            }
         }
-        try appendReply(out, allocator, .array, frame.id, &.{}, body.items);
+        std.mem.writeInt(u32, out.items[start + 4 ..][0..4], @intCast(out.items.len - start - header_total), .little);
         return .{};
     }
 
@@ -2166,9 +2567,7 @@ pub const Conn = struct {
             return self.fail(out, frame, .malformed, .not_executed, false, "count must be 1..10000");
         // Validation phase: tiling + caps, zero keys applied on
         // any failure (APPLIED_COUNT 0 in the error detail).
-        const Entry = struct { key: []const u8, value: []const u8 };
-        var entries: std.ArrayList(Entry) = .empty;
-        defer entries.deinit(allocator);
+        // Two passes over the frame bytes; no heap entry list.
         var pos: usize = 4;
         for (0..count) |_| {
             if (frame.args.len - pos < 2) return self.msetValidationFail(frame, out);
@@ -2176,16 +2575,13 @@ pub const Conn = struct {
             pos += 2;
             if (klen == 0 or klen > max_key or klen > frame.args.len - pos)
                 return self.msetValidationFail(frame, out);
-            const key = frame.args[pos..][0..klen];
             pos += klen;
             if (frame.args.len - pos < 4) return self.msetValidationFail(frame, out);
             const vlen = readInt(u32, frame.args[pos..]);
             pos += 4;
             if (vlen > max_value or vlen > frame.args.len - pos)
                 return self.msetValidationFail(frame, out);
-            const value = frame.args[pos..][0..vlen];
             pos += vlen;
-            try entries.append(allocator, .{ .key = key, .value = value });
         }
         if (pos != frame.args.len) return self.msetValidationFail(frame, out);
         if (self.store().walPendingRecords() > wal_pending_cap)
@@ -2193,8 +2589,17 @@ pub const Conn = struct {
         // Execution phase: listed order, one group-commit barrier
         // (the transport's per-feed barrier), not atomic.
         var applied: u32 = 0;
-        for (entries.items) |entry| {
-            _ = self.store().applyBin(.{ .set = .{ .key = entry.key, .value = entry.value } }, null) catch {
+        pos = 4;
+        for (0..count) |_| {
+            const klen = readInt(u16, frame.args[pos..]);
+            pos += 2;
+            const key = frame.args[pos..][0..klen];
+            pos += klen;
+            const vlen = readInt(u32, frame.args[pos..]);
+            pos += 4;
+            const value = frame.args[pos..][0..vlen];
+            pos += vlen;
+            _ = self.store().applyBin(.{ .set = .{ .key = key, .value = value } }, null) catch {
                 // Partial outcome: bitmap of definitely-applied
                 // positions (a prefix, by listed-order execution).
                 const bitmap_len = (count + 7) / 8;
@@ -2658,18 +3063,107 @@ fn parseReply(data: []const u8) ReplyView {
 
 fn replyInt(data: []const u8) i64 {
     const view = parseReply(data);
-    std.debug.assert(view.rtype == @intFromEnum(ReplyType.int));
+    std.debug.assert(view.rtype == @backingInt(ReplyType.int));
     return readInt(i64, view.body);
 }
 
 fn errorCode(data: []const u8) u16 {
     const view = parseReply(data);
-    std.debug.assert(view.rtype == @intFromEnum(ReplyType.err));
+    std.debug.assert(view.rtype == @backingInt(ReplyType.err));
     return readInt(u16, view.body);
 }
 
 fn errorState(data: []const u8) u8 {
     return parseReply(data).body[2];
+}
+
+test "protocol_v2: steady-state allocations per op" {
+    const Counting = struct {
+        parent: Allocator,
+        allocs: usize = 0,
+        frees: usize = 0,
+        resizes: usize = 0,
+        fn allocator(self: *@This()) Allocator {
+            return .{ .ptr = self, .vtable = &.{
+                .alloc = alloc,
+                .resize = resize,
+                .remap = remap,
+                .free = free,
+            } };
+        }
+        fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.allocs += 1;
+            return self.parent.rawAlloc(len, alignment, ra);
+        }
+        fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.resizes += 1;
+            return self.parent.rawResize(memory, alignment, new_len, ra);
+        }
+        fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.resizes += 1;
+            return self.parent.rawRemap(memory, alignment, new_len, ra);
+        }
+        fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.frees += 1;
+            self.parent.rawFree(memory, alignment, ra);
+        }
+        fn reset(self: *@This()) void {
+            self.allocs = 0;
+            self.frees = 0;
+            self.resizes = 0;
+        }
+    };
+    var counting = Counting{ .parent = testing.allocator };
+    const alloc = counting.allocator();
+    var store = Store.init(alloc, "alloc", null, null);
+    defer store.deinit();
+    const server = try Server.init(alloc, &store, .{ .epoch = 1 });
+    defer server.deinit();
+    const conn = try Conn.init(alloc, server, false, null);
+    defer conn.deinit();
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(alloc);
+    const hello = try encodeHello(alloc, 1, server_features, 0, max_frame_body, max_value, max_push_payload, @splat(0));
+    defer alloc.free(hello);
+    const set_frame = try encodeRequest(alloc, .set, false, 2, "k", "v", &.{});
+    defer alloc.free(set_frame);
+    const get_frame = try encodeRequest(alloc, .get, false, 3, "k", &.{}, &.{});
+    defer alloc.free(get_frame);
+    const incr_frame = try encodeRequest(alloc, .incr, false, 4, "n", &.{}, &.{});
+    defer alloc.free(incr_frame);
+    const mget_args = [_]u8{ 1, 0, 0, 0, 1, 0, 'k' };
+    const mget_frame = try encodeRequest(alloc, .mget, false, 5, &.{}, &mget_args, &.{});
+    defer alloc.free(mget_frame);
+    // Warmup: negotiate, create keys, grow reply capacity.
+    for ([_][]const u8{ hello, set_frame, get_frame, incr_frame, mget_frame }) |frame| {
+        out.clearRetainingCapacity();
+        _ = try conn.feed(frame, &out, sys.milliNow());
+    }
+    const Measure = struct {
+        fn run(c: *Conn, frame: []const u8, o: *std.ArrayList(u8), cnt: *Counting) !usize {
+            cnt.reset();
+            for (0..100) |_| {
+                o.clearRetainingCapacity();
+                _ = try c.feed(frame, o, sys.milliNow());
+            }
+            return cnt.allocs + cnt.resizes;
+        }
+    };
+    const set_allocs = try Measure.run(conn, set_frame, &out, &counting);
+    const get_allocs = try Measure.run(conn, get_frame, &out, &counting);
+    const incr_allocs = try Measure.run(conn, incr_frame, &out, &counting);
+    const mget_allocs = try Measure.run(conn, mget_frame, &out, &counting);
+    std.debug.print("allocs/100ops set={d} get={d} incr={d} mget={d}\n", .{ set_allocs, get_allocs, incr_allocs, mget_allocs });
+    // Steady state: no per-op heap allocation on the hot paths
+    // (existing key, inline value, reply capacity retained).
+    try testing.expectEqual(@as(usize, 0), set_allocs);
+    try testing.expectEqual(@as(usize, 0), get_allocs);
+    try testing.expectEqual(@as(usize, 0), incr_allocs);
+    try testing.expectEqual(@as(usize, 0), mget_allocs);
 }
 
 test "protocol_v2: golden frame vectors byte-exact" {
@@ -2719,7 +3213,7 @@ test "protocol_v2: HELLO negotiation failures and feature enforcement" {
         defer testing.allocator.free(frame);
         const result = try rig.conn.feed(frame, &rig.out, sys.milliNow());
         try testing.expect(result.close_after_send);
-        try testing.expectEqual(@intFromEnum(ErrorCode.version), errorCode(rig.out.items));
+        try testing.expectEqual(@backingInt(ErrorCode.version), errorCode(rig.out.items));
     }
     // Required unsupported feature -> FEATURE + close, missing bits detail.
     {
@@ -2729,14 +3223,14 @@ test "protocol_v2: HELLO negotiation failures and feature enforcement" {
         defer testing.allocator.free(frame);
         const result = try rig.conn.feed(frame, &rig.out, sys.milliNow());
         try testing.expect(result.close_after_send);
-        try testing.expectEqual(@intFromEnum(ErrorCode.feature), errorCode(rig.out.items));
+        try testing.expectEqual(@backingInt(ErrorCode.feature), errorCode(rig.out.items));
     }
     // Frame before HELLO -> NOT_NEGOTIATED + close.
     {
         const rig = try TestRig.init(.{ .epoch = 7 });
         defer rig.deinit();
         const reply = try rig.callOp(.get, null, "k", &.{});
-        try testing.expectEqual(@intFromEnum(ErrorCode.not_negotiated), errorCode(reply));
+        try testing.expectEqual(@backingInt(ErrorCode.not_negotiated), errorCode(reply));
     }
     // Negotiated without QUIET/HAS_ID: using them is FEATURE.
     {
@@ -2748,14 +3242,14 @@ test "protocol_v2: HELLO negotiation failures and feature enforcement" {
         const quiet = try encodeRequest(testing.allocator, .set, true, null, "k", "v", &.{});
         defer testing.allocator.free(quiet);
         const reply = try rig.call(quiet);
-        try testing.expectEqual(@intFromEnum(ErrorCode.feature), errorCode(reply));
+        try testing.expectEqual(@backingInt(ErrorCode.feature), errorCode(reply));
         const with_id = try encodeRequest(testing.allocator, .get, false, 9, "k", &.{}, &.{});
         defer testing.allocator.free(with_id);
         const reply2 = try rig.call(with_id);
-        try testing.expectEqual(@intFromEnum(ErrorCode.feature), errorCode(reply2));
+        try testing.expectEqual(@backingInt(ErrorCode.feature), errorCode(reply2));
         // Second HELLO -> ALREADY_NEGOTIATED, connection stays.
         const reply3 = try rig.call(hello);
-        try testing.expectEqual(@intFromEnum(ErrorCode.already_negotiated), errorCode(reply3));
+        try testing.expectEqual(@backingInt(ErrorCode.already_negotiated), errorCode(reply3));
     }
 }
 
@@ -2770,7 +3264,7 @@ test "protocol_v2: binary values, empty value vs null, big value" {
     // Empty value is VALUE len 0, distinct from NULL.
     _ = try rig.callOp(.set, 3, "empty", &.{});
     const empty_reply = try rig.callOp(.get, 4, "empty", &.{});
-    try testing.expectEqual(@intFromEnum(ReplyType.value), parseReply(empty_reply).rtype);
+    try testing.expectEqual(@backingInt(ReplyType.value), parseReply(empty_reply).rtype);
     try testing.expectEqual(@as(usize, 0), parseReply(empty_reply).body.len);
     // 1 MiB value round-trips; 1 MiB + 1 is TOO_LARGE NOT_EXECUTED.
     const big = try testing.allocator.alloc(u8, max_value);
@@ -2783,8 +3277,8 @@ test "protocol_v2: binary values, empty value vs null, big value" {
     defer testing.allocator.free(too_big);
     @memset(too_big, 0xcd);
     const err_reply = try rig.callOp(.set, 7, "big2", too_big);
-    try testing.expectEqual(@intFromEnum(ErrorCode.too_large), errorCode(err_reply));
-    try testing.expectEqual(@intFromEnum(ExecState.not_executed), errorState(err_reply));
+    try testing.expectEqual(@backingInt(ErrorCode.too_large), errorCode(err_reply));
+    try testing.expectEqual(@backingInt(ExecState.not_executed), errorState(err_reply));
 }
 
 test "protocol_v2: batch partial failure, quiet sub-ops, tiling" {
@@ -2811,16 +3305,16 @@ test "protocol_v2: batch partial failure, quiet sub-ops, tiling" {
     defer alloc.free(batch);
     const reply = try rig.call(batch);
     const view = parseReply(reply);
-    try testing.expectEqual(@intFromEnum(ReplyType.batch_reply), view.rtype);
+    try testing.expectEqual(@backingInt(ReplyType.batch_reply), view.rtype);
     try testing.expectEqual(@as(?u32, 99), view.id);
     // Three slots: OK, ERROR, VALUE "2" (quiet produced none, and
     // the GET observes the quiet SET before it).
     var pos: usize = 0;
     const slot1 = parseReply(view.body[pos..]);
-    try testing.expectEqual(@intFromEnum(ReplyType.ok), slot1.rtype);
+    try testing.expectEqual(@backingInt(ReplyType.ok), slot1.rtype);
     pos += slot1.total;
     const slot2 = parseReply(view.body[pos..]);
-    try testing.expectEqual(@intFromEnum(ReplyType.err), slot2.rtype);
+    try testing.expectEqual(@backingInt(ReplyType.err), slot2.rtype);
     pos += slot2.total;
     const slot3 = parseReply(view.body[pos..]);
     try testing.expectEqualStrings("2", slot3.body);
@@ -2837,7 +3331,7 @@ test "protocol_v2: batch partial failure, quiet sub-ops, tiling" {
     rig.out.clearRetainingCapacity();
     const result = try rig.conn.feed(bad_batch, &rig.out, sys.milliNow());
     try testing.expect(result.close_after_send);
-    try testing.expectEqual(@intFromEnum(ErrorCode.malformed), errorCode(rig.out.items));
+    try testing.expectEqual(@backingInt(ErrorCode.malformed), errorCode(rig.out.items));
     // Outer QUIET batch is illegal.
     const quiet_batch = try encodeRequest(alloc, .batch, true, null, &.{}, sub1, &.{});
     defer alloc.free(quiet_batch);
@@ -2845,7 +3339,7 @@ test "protocol_v2: batch partial failure, quiet sub-ops, tiling" {
     defer rig2.deinit();
     try rig2.hello();
     const qreply = try rig2.call(quiet_batch);
-    try testing.expectEqual(@intFromEnum(ErrorCode.malformed), errorCode(qreply));
+    try testing.expectEqual(@backingInt(ErrorCode.malformed), errorCode(qreply));
 }
 
 test "protocol_v2: QUIET legality and HAS_ID dependency" {
@@ -2857,7 +3351,7 @@ test "protocol_v2: QUIET legality and HAS_ID dependency" {
     const quiet_get = try encodeRequest(alloc, .get, true, null, "k", &.{}, &.{});
     defer alloc.free(quiet_get);
     const reply = try rig.call(quiet_get);
-    try testing.expectEqual(@intFromEnum(ErrorCode.malformed), errorCode(reply));
+    try testing.expectEqual(@backingInt(ErrorCode.malformed), errorCode(reply));
     // Pipelined SET then GET same key with ids: GET observes SET.
     const set_frame = try encodeRequest(alloc, .set, false, 10, "k", "v", &.{});
     defer alloc.free(set_frame);
@@ -2889,7 +3383,7 @@ test "protocol_v2: push ordering, pattern, unsubscribe" {
     var seqs: [4]u64 = undefined;
     for (rig.pushes.items, 0..) |push, i| {
         const view = parseReply(push);
-        try testing.expectEqual(@intFromEnum(ReplyType.push), view.rtype);
+        try testing.expectEqual(@backingInt(ReplyType.push), view.rtype);
         const chan_len = readInt(u16, view.body);
         var pos: usize = 2 + chan_len;
         const pat_len = readInt(u16, view.body[pos..]);
@@ -2910,12 +3404,58 @@ test "protocol_v2: push ordering, pattern, unsubscribe" {
     defer testing.allocator.free(big_msg);
     @memset(big_msg, 'x');
     const err_reply = try rig.callOp(.publish, 8, "news", big_msg);
-    try testing.expectEqual(@intFromEnum(ErrorCode.too_large), errorCode(err_reply));
+    try testing.expectEqual(@backingInt(ErrorCode.too_large), errorCode(err_reply));
     _ = try rig.callOp(.publish, 9, "news", "four");
     const last = parseReply(rig.pushes.items[rig.pushes.items.len - 1]);
     const chan_len = readInt(u16, last.body);
     const seq = readInt(u64, last.body[2 + chan_len + 2 ..]);
     try testing.expectEqual(@as(u64, 4), seq);
+}
+
+test "protocol_v2: HELLO body cap enforced from header, channel index isolation" {
+    // Oversized HELLO rejected from the 8-byte header alone,
+    // before any body bytes arrive.
+    {
+        const rig = try TestRig.init(.{ .epoch = 7 });
+        defer rig.deinit();
+        var header: [8]u8 = @splat(0);
+        std.mem.writeInt(u32, header[4..8], max_hello_body + 1, .little);
+        const result = try rig.conn.feed(&header, &rig.out, sys.milliNow());
+        try testing.expect(result.close_after_send);
+        try testing.expectEqual(@backingInt(ErrorCode.too_large), errorCode(rig.out.items));
+    }
+    // Exact subscriptions are indexed by channel: subscribing
+    // to many other channels does not deliver (or count) on
+    // publish, channelNames lists each channel once, and
+    // unsubscribe removes the bucket.
+    {
+        const rig = try TestRig.init(.{ .epoch = 7 });
+        defer rig.deinit();
+        try rig.hello();
+        var name_buf: [16]u8 = undefined;
+        for (0..50) |i| {
+            const name = try std.fmt.bufPrint(&name_buf, "chan-{d}", .{i});
+            _ = try rig.callOp(.subscribe, 1, name, &.{});
+        }
+        _ = try rig.callOp(.subscribe, 2, "target", &.{});
+        try testing.expectEqual(@as(usize, 51), rig.server.subscriptionCount());
+        const names = try rig.server.channelNames(testing.allocator);
+        defer {
+            for (names) |name| testing.allocator.free(name);
+            testing.allocator.free(names);
+        }
+        try testing.expectEqual(@as(usize, 51), names.len);
+        const reply = try rig.callOp(.publish, 3, "target", "hello");
+        try testing.expectEqual(@as(i64, 1), replyInt(reply));
+        try testing.expectEqual(@as(usize, 1), rig.pushes.items.len);
+        _ = try rig.callOp(.unsubscribe, 4, "target", &.{});
+        try testing.expectEqual(@as(usize, 50), rig.server.subscriptionCount());
+        const reply2 = try rig.callOp(.publish, 5, "target", "again");
+        try testing.expectEqual(@as(i64, 0), replyInt(reply2));
+        // Stats shards sum across reactors.
+        try testing.expect(rig.server.opsTotal() >= 55);
+        try testing.expectEqual(@as(u64, 1), rig.server.pushesTotal());
+    }
 }
 
 test "protocol_v2: idempotency dedup and conflict" {
@@ -2944,14 +3484,14 @@ test "protocol_v2: idempotency dedup and conflict" {
     const conflict = try encodeRequest(alloc, .incrby, false, 3, "ctr", &delta, ext.items);
     defer alloc.free(conflict);
     const conflict_reply = try rig.call(conflict);
-    try testing.expectEqual(@intFromEnum(ErrorCode.idempotency_conflict), errorCode(conflict_reply));
-    try testing.expectEqual(@intFromEnum(ExecState.not_executed), errorState(conflict_reply));
+    try testing.expectEqual(@backingInt(ErrorCode.idempotency_conflict), errorCode(conflict_reply));
+    try testing.expectEqual(@backingInt(ExecState.not_executed), errorState(conflict_reply));
     // Idempotency on MSET is malformed (multi-shard).
     const mset_args = [_]u8{ 1, 0, 0, 0, 1, 0, 'a', 1, 0, 0, 0, '1' };
     const mset = try encodeRequest(alloc, .mset, false, 4, &.{}, &mset_args, ext.items);
     defer alloc.free(mset);
     const mset_reply = try rig.call(mset);
-    try testing.expectEqual(@intFromEnum(ErrorCode.malformed), errorCode(mset_reply));
+    try testing.expectEqual(@backingInt(ErrorCode.malformed), errorCode(mset_reply));
 }
 
 test "protocol_v2: deadline, durability unsupported, overflow" {
@@ -2967,10 +3507,10 @@ test "protocol_v2: deadline, durability unsupported, overflow" {
     defer alloc.free(frame);
     rig.out.clearRetainingCapacity();
     _ = try rig.conn.feed(frame, &rig.out, sys.milliNow() - 10_000);
-    try testing.expectEqual(@intFromEnum(ErrorCode.deadline_exceeded), errorCode(rig.out.items));
-    try testing.expectEqual(@intFromEnum(ExecState.not_executed), errorState(rig.out.items));
+    try testing.expectEqual(@backingInt(ErrorCode.deadline_exceeded), errorCode(rig.out.items));
+    try testing.expectEqual(@backingInt(ExecState.not_executed), errorState(rig.out.items));
     const get_reply = try rig.callOp(.get, 2, "k", &.{});
-    try testing.expectEqual(@intFromEnum(ReplyType.null), parseReply(get_reply).rtype);
+    try testing.expectEqual(@backingInt(ReplyType.null), parseReply(get_reply).rtype);
     // No WAL: durability L1 request is DURABILITY_UNSUPPORTED.
     var ext2: std.ArrayList(u8) = .empty;
     defer ext2.deinit(alloc);
@@ -2978,7 +3518,7 @@ test "protocol_v2: deadline, durability unsupported, overflow" {
     const dur_frame = try encodeRequest(alloc, .set, false, 3, "k", "v", ext2.items);
     defer alloc.free(dur_frame);
     const dur_reply = try rig.call(dur_frame);
-    try testing.expectEqual(@intFromEnum(ErrorCode.durability_unsupported), errorCode(dur_reply));
+    try testing.expectEqual(@backingInt(ErrorCode.durability_unsupported), errorCode(dur_reply));
     // INCRBY overflow: NOT_EXECUTED, value unchanged.
     var max_buf: [8]u8 = undefined;
     std.mem.writeInt(i64, &max_buf, std.math.maxInt(i64), .little);
@@ -2986,13 +3526,13 @@ test "protocol_v2: deadline, durability unsupported, overflow" {
     var one_buf: [8]u8 = undefined;
     std.mem.writeInt(i64, &one_buf, 1, .little);
     const over = try rig.callOp(.incrby, 5, "c", &one_buf);
-    try testing.expectEqual(@intFromEnum(ErrorCode.overflow), errorCode(over));
+    try testing.expectEqual(@backingInt(ErrorCode.overflow), errorCode(over));
     const c_reply = try rig.callOp(.get, 6, "c", &.{});
     try testing.expectEqualStrings("9223372036854775807", parseReply(c_reply).body);
     // DECRBY negating i64 min overflows.
     std.mem.writeInt(i64, &one_buf, std.math.minInt(i64), .little);
     const decr = try rig.callOp(.decrby, 7, "c", &one_buf);
-    try testing.expectEqual(@intFromEnum(ErrorCode.overflow), errorCode(decr));
+    try testing.expectEqual(@backingInt(ErrorCode.overflow), errorCode(decr));
 }
 
 test "protocol_v2: AUTH plaintext forbidden, insecure override, rate limit" {
@@ -3001,18 +3541,18 @@ test "protocol_v2: AUTH plaintext forbidden, insecure override, rate limit" {
     try rig.hello();
     // Ops before AUTH are UNAUTHENTICATED.
     const get_reply = try rig.callOp(.get, 1, "k", &.{});
-    try testing.expectEqual(@intFromEnum(ErrorCode.unauthenticated), errorCode(get_reply));
+    try testing.expectEqual(@backingInt(ErrorCode.unauthenticated), errorCode(get_reply));
     // AUTH on plaintext: FORBIDDEN even with the right token.
     const auth_reply = try rig.callOp(.auth, 2, &.{}, "s3cret");
-    try testing.expectEqual(@intFromEnum(ErrorCode.forbidden), errorCode(auth_reply));
+    try testing.expectEqual(@backingInt(ErrorCode.forbidden), errorCode(auth_reply));
 
     const rig2 = try TestRig.init(.{ .epoch = 7, .auth_token = "s3cret", .allow_insecure_auth = true });
     defer rig2.deinit();
     try rig2.hello();
     const bad = try rig2.callOp(.auth, 1, &.{}, "wrong");
-    try testing.expectEqual(@intFromEnum(ErrorCode.unauthenticated), errorCode(bad));
+    try testing.expectEqual(@backingInt(ErrorCode.unauthenticated), errorCode(bad));
     const good = try rig2.callOp(.auth, 2, &.{}, "s3cret");
-    try testing.expectEqual(@intFromEnum(ReplyType.ok), parseReply(good).rtype);
+    try testing.expectEqual(@backingInt(ReplyType.ok), parseReply(good).rtype);
     _ = try rig2.callOp(.set, 3, "k", "v");
     const after = try rig2.callOp(.get, 4, "k", &.{});
     try testing.expectEqualStrings("v", parseReply(after).body);
@@ -3032,7 +3572,7 @@ test "protocol_v2: malformed frames and fuzz never crash or execute garbage" {
         try testing.expectEqual(@as(usize, 0), result.consumed);
         try testing.expectEqual(@as(usize, 0), rig.out.items.len);
         const get_reply = try rig.callOp(.get, 2, "k", &.{});
-        try testing.expectEqual(@intFromEnum(ReplyType.null), parseReply(get_reply).rtype);
+        try testing.expectEqual(@backingInt(ReplyType.null), parseReply(get_reply).rtype);
     }
     // Reserved flag bit: error + close.
     {
@@ -3067,9 +3607,9 @@ test "protocol_v2: malformed frames and fuzz never crash or execute garbage" {
         const frame = try encodeRequest(alloc, .get, false, 1, "k", &.{}, ext.items);
         defer alloc.free(frame);
         const reply = try rig.call(frame);
-        try testing.expectEqual(@intFromEnum(ErrorCode.unknown_extension), errorCode(reply));
+        try testing.expectEqual(@backingInt(ErrorCode.unknown_extension), errorCode(reply));
         const after = try rig.callOp(.ping, 2, &.{}, &.{});
-        try testing.expectEqual(@intFromEnum(ReplyType.ok), parseReply(after).rtype);
+        try testing.expectEqual(@backingInt(ReplyType.ok), parseReply(after).rtype);
         // Unknown optional extension is skipped.
         var ext2: std.ArrayList(u8) = .empty;
         defer ext2.deinit(alloc);
@@ -3077,7 +3617,7 @@ test "protocol_v2: malformed frames and fuzz never crash or execute garbage" {
         const frame2 = try encodeRequest(alloc, .ping, false, 3, &.{}, &.{}, ext2.items);
         defer alloc.free(frame2);
         const reply2 = try rig.call(frame2);
-        try testing.expectEqual(@intFromEnum(ReplyType.ok), parseReply(reply2).rtype);
+        try testing.expectEqual(@backingInt(ReplyType.ok), parseReply(reply2).rtype);
     }
     // Deterministic fuzz: mutate a valid pipeline, feed to a
     // negotiated connection; must never crash, and any reply
@@ -3120,7 +3660,7 @@ test "protocol_v2: hash ops, scan, channels, stats, mset validation" {
     const hlen = try rig.callOp(.hlen, 3, "h", &.{});
     try testing.expectEqual(@as(i64, 2), replyInt(hlen));
     const hgetall = try rig.callOp(.hgetall, 4, "h", &.{});
-    try testing.expectEqual(@intFromEnum(ReplyType.map), parseReply(hgetall).rtype);
+    try testing.expectEqual(@backingInt(ReplyType.map), parseReply(hgetall).rtype);
     try testing.expectEqual(@as(u32, 2), readInt(u32, parseReply(hgetall).body));
     // HINCRBY on non-integer field: TYPE_ERROR EXECUTED_FAILED.
     var bad_args: std.ArrayList(u8) = .empty;
@@ -3128,8 +3668,8 @@ test "protocol_v2: hash ops, scan, channels, stats, mset validation" {
     try bad_args.appendSlice(alloc, "\x02\x00f1");
     try bad_args.appendSlice(alloc, &delta);
     const bad = try rig.callOp(.hincrby, 5, "h", bad_args.items);
-    try testing.expectEqual(@intFromEnum(ErrorCode.type_error), errorCode(bad));
-    try testing.expectEqual(@intFromEnum(ExecState.executed_failed), errorState(bad));
+    try testing.expectEqual(@backingInt(ErrorCode.type_error), errorCode(bad));
+    try testing.expectEqual(@backingInt(ExecState.executed_failed), errorState(bad));
     // SCAN prefix + CHANNELS + STATS shapes.
     _ = try rig.callOp(.set, 6, "user:1", "a");
     _ = try rig.callOp(.set, 7, "user:2", "b");
@@ -3138,19 +3678,19 @@ test "protocol_v2: hash ops, scan, channels, stats, mset validation" {
     std.mem.writeInt(u32, scan_args[8..12], 10, .little);
     const scan = try rig.callOp(.scan, 8, "user:", &scan_args);
     const scan_view = parseReply(scan);
-    try testing.expectEqual(@intFromEnum(ReplyType.array), scan_view.rtype);
+    try testing.expectEqual(@backingInt(ReplyType.array), scan_view.rtype);
     try testing.expectEqual(@as(u32, 2), readInt(u32, scan_view.body[8..]));
     _ = try rig.callOp(.subscribe, 9, "alerts", &.{});
     const channels = try rig.callOp(.channels, 10, &.{}, &.{});
     try testing.expectEqual(@as(u32, 1), readInt(u32, parseReply(channels).body));
     const stats = try rig.callOp(.stats, 11, &.{}, &.{});
-    try testing.expectEqual(@intFromEnum(ReplyType.map), parseReply(stats).rtype);
+    try testing.expectEqual(@backingInt(ReplyType.map), parseReply(stats).rtype);
     // MSET validation failure applies zero keys.
     const bad_mset = [_]u8{ 2, 0, 0, 0, 1, 0, 'x', 1, 0, 0, 0, '1', 0, 0 };
     const mset_reply = try rig.callOp(.mset, 12, &.{}, &bad_mset);
-    try testing.expectEqual(@intFromEnum(ErrorCode.malformed), errorCode(mset_reply));
+    try testing.expectEqual(@backingInt(ErrorCode.malformed), errorCode(mset_reply));
     const x_reply = try rig.callOp(.get, 13, "x", &.{});
-    try testing.expectEqual(@intFromEnum(ReplyType.null), parseReply(x_reply).rtype);
+    try testing.expectEqual(@backingInt(ReplyType.null), parseReply(x_reply).rtype);
 }
 
 test "protocol_v2: patternMatch glob" {
