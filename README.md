@@ -13,11 +13,16 @@ thousands of concurrent connections. Measured, not claimed:
 [![CI](https://github.com/psrockstar098/beat-erlang/actions/workflows/bench.yml/badge.svg)](https://github.com/psrockstar098/beat-erlang/actions/workflows/bench.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Zig](https://img.shields.io/badge/zig-0.17.1-orange.svg)](https://ziglang.org)
-[![Stars](https://img.shields.io/github/stars/psrockstar098/beat-erlang?style=social)](https://github.com/psrockstar098/beat-erlang/stargazers)
+[![Stars](https://img.shields.io/github/stars/psrockstar098/BEAT?style=social)](https://github.com/psrockstar098/BEAT/stargazers)
 
 </div>
 
-One distributed key-value/echo program, four ways, one benchmark —
+This repo is the release tree: the Zig library/server plus client
+SDKs. The Erlang reference implementation and the C++ benchmark
+harness live in the lab repo
+[beat-erlang](https://github.com/psrockstar098/beat-erlang) and are
+not shipped here. One distributed key-value/echo program, four ways,
+one benchmark (run in the lab) —
 same protocol ([docs/protocol.md](docs/protocol.md): `SET`/`GET`/`DEL`,
 `INCRBY`/`DECR`, `ADDSET`/`DELSET`/`CARD`/`MEMBERS`, `EXPIRE`/`TTL`,
 `HSET`/`HGET`/`HDEL`/`HGETALL`/`HLEN`/`HINCRBY`, cross-node
@@ -39,7 +44,10 @@ including where Zig loses:
 - [x] **500k connections** — SO_REUSEPORT reactors, key-sharded store, work-stealing. [docs/concurrency.md](docs/concurrency.md)
 - [x] **Durable state** — WAL group commit + snapshots + RocksDB LSM; SIGKILL-safe, ~2 ms power-loss window. [docs/system-design.md](docs/system-design.md)
 - [x] **Distributed** — SWIM-lite gossip replication, CRDTs (PN-Counter, OR-Set).
-- [x] **mTLS** — OpenSSL 3.0, tested live; C, Go and JS SDKs with pooling, reconnect, batching. [docs/sdk.md](docs/sdk.md)
+- [x] **mTLS** — OpenSSL 3.0, tested live; client SDKs in C, C#/.NET,
+  Elixir, Erlang, Go, Java, JS/TS, PHP, Python and Ruby (`sdk/`),
+  with pooling, reconnect and batching where the language allows.
+  [docs/sdk.md](docs/sdk.md)
 - [x] **SIMD + lock-free** — `@Vector` hash, OpenSSL SHA-256 (asm), hand-built MPMC/SPSC queues.
 - [x] **io_uring** — multi-reactor opt-in `--uring` (one ring/worker, SO_REUSEPORT, batched WAL barrier + one submit per CQE batch); CI-benched 2026-12-12 (below); epoll multi stays default: same speed, ~11× less memory.
 
@@ -53,18 +61,34 @@ cd zig && zig build -j2
 ./zig-out/bin/beat-zig --vm --port 5555 --data-dir /tmp/beat-zig        # VM actors
 ```
 
-```sh
-# Erlang reference (OTP 25+)
-cd apps/erlang && make && make test
-bash run.sh --port 5556 --data-dir /tmp/beat-erl
+Smoke suites: `./zig-out/bin/beat-test smoke|multi|vm|all`.
+The Erlang reference, the benchmark harness and its full run
+history (`bench/STATUS.md`, bad runs included) are in the lab repo
+[beat-erlang](https://github.com/psrockstar098/beat-erlang).
 
-# Benchmark all four: 1k/5k/10k/30k/50k/80k/100k/150k/200k/350k
-bash bench/run.sh compare
-```
+## Client SDKs
 
-Tests: Zig unit 49 passed, 3 skipped; Erlang eunit 11/11; smoke suites
-`./zig-out/bin/beat-test smoke|multi|vm|all`, plus harness
-kill-test/failover.
+Ten SDKs under `sdk/`, same API shape, each with its own README,
+example, tests and bench/ramp results:
+
+| SDK | Path | SDK | Path |
+|---|---|---|---|
+| C | [`sdk/c`](sdk/c) | Java | [`sdk/java`](sdk/java) |
+| C#/.NET | [`sdk/csharp`](sdk/csharp) | JS/TS | [`sdk/js`](sdk/js) |
+| Elixir | [`sdk/elixir`](sdk/elixir) | PHP | [`sdk/php`](sdk/php) |
+| Erlang | [`sdk/erlang`](sdk/erlang) | Python | [`sdk/python`](sdk/python) |
+| Go | [`sdk/go`](sdk/go) | Ruby | [`sdk/ruby`](sdk/ruby) |
+
+SDK connection ramps, honest: the C and JS SDKs held 50,000
+connections with 0 errors — but on this VM that took sharding
+across multiple client/server processes (hard fd limit 4096), so
+it is **not** a true single-server 50k proof; that needs CI or a
+host with a raised fd limit (`sdk/c/bench/ci-ramp.sh`,
+`sdk/go/bench/run-ramp-50k.sh`, JS `bench/ramp.mjs --sdk-only`).
+Other SDKs held every level they attempted at lower counts
+(e.g. Java/Python to 3,000, capped by the same fd limit, not by
+the client). Per-SDK numbers, including where the SDK trails raw
+sockets: each SDK's `bench/RESULTS*.md`.
 
 ## Benchmarks — CI ramp, 2026-12-12
 
@@ -125,7 +149,7 @@ memory; all three Zig variants beat Erlang at 350k. Pass-2 targets,
 honest: memory hit (store −40%), VM CPU/op ~−15%, speed 1–2×
 missed — 2 syscalls/op floor at pipeline 1. Runner variance 20–40%
 between runs — compare within one run only. History, including bad
-runs: `bench/STATUS.md`.
+runs: `bench/STATUS.md` in the lab repo.
 
 **io_uring measured** (CI run 49020856843, 2026-12-12, same-run
 compare, serving-path evidence in artifact: multi-reactor active,
@@ -165,8 +189,8 @@ registered buffers, not more rings.
   I/O are blocked in this environment; TCP carries the real traffic.
 - Erlang still wins on process isolation at scale, preemptive
   fairness (raw Zig has none), and hot code upgrades.
-- Language bindings (C/C++/Go/Rust) come after the library beats
-  Erlang; C and Go client SDKs already exist in `sdk/`.
+- Client SDKs exist for ten languages (above); embeddable
+  language bindings (C ABI / Rust crate) are not shipped yet.
 - Security: hard-tested both sides 2026-12-12. Before fixes Erlang
   was less safe (unauthenticated gossip + unsafe deserialization =
   remote atom exhaustion); criticals fixed both sides, now roughly
@@ -180,25 +204,24 @@ registered buffers, not more rings.
 - [docs/concurrency.md](docs/concurrency.md) — how 350k concurrent connections are achieved
 - [docs/system-design.md](docs/system-design.md) — spec, components, data flow, durability, limits
 - [docs/vm.md](docs/vm.md) — VM variant detail
-- [docs/sdk.md](docs/sdk.md) — C/Go SDK design
-- [docs/security.md](docs/security.md) + [docs/security-erlang.md](docs/security-erlang.md) — threat model, fixed criticals, accepted risks
-- [bench/STATUS.md](bench/STATUS.md) — full run history, bad runs included
+- [docs/sdk.md](docs/sdk.md) — SDK design
+- [docs/protocol.md](docs/protocol.md) + [docs/protocol-extensions.md](docs/protocol-extensions.md) — wire protocol, `HELLO 2` framing
+- [docs/security.md](docs/security.md) — threat model, fixed criticals, accepted risks
 - [zig/STATUS.md](zig/STATUS.md) — current Zig state
 
 ## Layout
 
 ```
-zig/           Zig library + server (STATUS.md = current state)
-apps/erlang/   OTP reference
-bench/         C++ harness + results/ (README.md = how to run/read)
-docs/          concurrency, system-design, vm, sdk, security
-sdk/c, sdk/go  client SDKs
+zig/    Zig library + server (STATUS.md = current state)
+docs/   concurrency, system-design, vm, protocol, sdk, security
+sdk/    client SDKs: c, csharp, elixir, erlang, go, java, js,
+        php, python, ruby
 ```
 
 ## Community & Support
 
-- [GitHub Issues](https://github.com/psrockstar098/beat-erlang/issues) — Best for: bugs and benchmark questions.
-- [GitHub Discussions](https://github.com/psrockstar098/beat-erlang/discussions) — Best for: design ideas and use cases.
+- [GitHub Issues](https://github.com/psrockstar098/BEAT/issues) — Best for: bugs and benchmark questions.
+- [GitHub Discussions](https://github.com/psrockstar098/BEAT/discussions) — Best for: design ideas and use cases.
 
 ## Contributing
 
