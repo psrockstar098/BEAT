@@ -50,8 +50,8 @@ including where Zig loses:
 - [x] **Distributed** — SWIM-lite gossip replication, CRDTs (PN-Counter, OR-Set).
 - [x] **BEAT Protocol v2.2.1** — binary frames, HELLO negotiation,
   BATCH/QUIET, extension TLVs, durability/idempotency, AUTH, PUSH;
-  v1 line protocol unchanged on the same port. All SDKs ship a v2
-  client with v1 fallback. [docs/protocol-v2.md](docs/protocol-v2.md)
+  v1 line protocol unchanged on the same port. Both SDKs ship a v2
+  client with opt-in v1 fallback. [docs/protocol-v2.md](docs/protocol-v2.md)
 - [x] **mTLS** — OpenSSL 3.0, tested live; client SDKs in JS/TS
   and Python (`sdk/`), with pooling, reconnect and batching.
   [docs/sdk.md](docs/sdk.md)
@@ -76,7 +76,7 @@ history (`bench/STATUS.md`, bad runs included) are in the lab repo
 ## Client SDKs
 
 Two SDKs under `sdk/`, same API shape, each with its own README,
-example, tests and bench/ramp results. Every SDK includes a BEAT
+example, tests and bench/ramp results. Both include a BEAT
 Protocol v2.2.1 client (HELLO, BATCH/QUIET, PUSH, extension TLVs,
 structured errors) with v1 fallback:
 
@@ -97,9 +97,7 @@ The Python SDK held every level it attempted at lower counts
 Per-SDK numbers, including where the SDK trails raw sockets:
 each SDK's `bench/RESULTS*.md`.
 
-## Benchmarks — CI ramp, 2026-12-12
-
-## Latest results — CI ramp, 2026-12-12
+## Benchmarks — CI ramp, 2026-12-12 — CI ramp, 2026-12-12
 
 Run [48983438623](https://github.com/psrockstar098/beat-erlang/actions/runs/48983438623),
 bench `20261212-141230` (pass 2: SSO inline keys, store memory −40%,
@@ -196,8 +194,9 @@ registered buffers, not more rings.
   I/O are blocked in this environment; TCP carries the real traffic.
 - Erlang still wins on process isolation at scale, preemptive
   fairness (raw Zig has none), and hot code upgrades.
-- Client SDKs exist for the eight lanes above (Zig is
-  server/library only — no Zig or C client SDK); embeddable
+- Client SDKs are JS/TS + Python only for now (return sequence
+  in Client SDKs above; Zig is server/library only — no Zig or
+  C client SDK); embeddable
   language bindings are not shipped yet. Protocol v2 in VM
   executor mode (`--vm`) is deferred; v2 runs on the epoll,
   mTLS, threaded and io_uring transports.
@@ -226,8 +225,7 @@ registered buffers, not more rings.
 zig/    Zig library + server (STATUS.md = current state)
 docs/   concurrency, system-design, vm, protocol, protocol-v2,
         sdk, security
-sdk/    client SDKs: csharp, elixir, erlang, go, java, js, php,
-        python, ruby
+sdk/    client SDKs (js, python)
 ```
 
 ## Community & Support

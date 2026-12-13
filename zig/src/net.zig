@@ -18,6 +18,7 @@ const Store = kv_mod.Store;
 const Actor = actor_mod.Actor;
 const Supervisor = supervisor_mod.Supervisor;
 
+/// Per-connection context for the portable std.Io path.
 pub const ConnCtx = struct {
     stream: net.Stream,
     io: std.Io,

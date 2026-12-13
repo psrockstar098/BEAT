@@ -57,6 +57,8 @@ pub const push_queue_bytes: usize = 256 * 1024;
 /// round's append count; only a stalled disk reaches it.
 pub const wal_pending_cap: usize = 4_000_000;
 
+/// Wire opcodes. Spec-frozen (docs/protocol-v2.md): never renumber;
+/// new ops take new values and a HELLO feature bit.
 pub const Op = enum(u8) {
     hello = 0x00,
     ping = 0x01,
@@ -151,6 +153,7 @@ pub const ReplyType = enum(u8) {
     batch_reply = 0x09,
 };
 
+/// Structured error codes; SDKs branch on these, not message text.
 pub const ErrorCode = enum(u16) {
     malformed = 1,
     unknown_op = 2,
@@ -175,6 +178,8 @@ pub const ErrorCode = enum(u16) {
     internal = 21,
 };
 
+/// Whether a failed mutation may have applied. MAYBE_COMMITTED
+/// means the client must check before retrying a write.
 pub const ExecState = enum(u8) {
     not_executed = 0,
     maybe_committed = 1,
@@ -202,6 +207,8 @@ pub const flag_batch: u8 = 1 << 2;
 pub const flag_has_ext: u8 = 1 << 4;
 const flag_reserved_mask: u8 = (1 << 3) | (1 << 5) | (1 << 6) | (1 << 7);
 
+/// Server-side v2 config (auth, epoch, identity, idempotency
+/// window). Per-connection negotiated limits live on Conn/HELLO.
 pub const Config = struct {
     /// Token AUTH secret; null = no token configured (auth not
     /// required). Copied by Server.init; never logged or echoed.

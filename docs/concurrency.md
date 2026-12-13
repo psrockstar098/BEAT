@@ -131,7 +131,7 @@ hook, so connection handling above is shared, not copied.
 
 ## Erlang — process per connection
 
-Code: `apps/erlang/src/`. The OTP way, done properly after the
+Code: `apps/erlang/src/` in the lab repo (not shipped here). The OTP way, done properly after the
 fair-fight fixes.
 
 - One `gen_server` process per connection (`beat_conn`), under 64
@@ -187,4 +187,4 @@ it; that caps measurement before it caps the server.
   free tiers do not give.
 
 Design detail: [system-design.md](system-design.md). VM detail:
-[vm.md](vm.md). Numbers history: `bench/STATUS.md`.
+[vm.md](vm.md). Numbers history: `bench/STATUS.md` in the lab repo.

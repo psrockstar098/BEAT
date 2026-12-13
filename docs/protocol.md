@@ -2,7 +2,8 @@
 
 The exact client protocol every implementation lane (Zig raw, Zig VM,
 Erlang reference, SDKs) must match byte for byte. The Erlang reference
-in `apps/erlang` implements this spec; where an implementation cannot
+(`apps/erlang` in the lab repo beat-erlang, not shipped here)
+implements this spec; where an implementation cannot
 match an edge, it must say so in its own docs instead of silently
 diverging.
 
