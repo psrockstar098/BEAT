@@ -52,9 +52,8 @@ including where Zig loses:
   BATCH/QUIET, extension TLVs, durability/idempotency, AUTH, PUSH;
   v1 line protocol unchanged on the same port. All SDKs ship a v2
   client with v1 fallback. [docs/protocol-v2.md](docs/protocol-v2.md)
-- [x] **mTLS** — OpenSSL 3.0, tested live; client SDKs in C#/.NET,
-  Elixir, Erlang, Go, Java, JS/TS, PHP, Python and Ruby (`sdk/`),
-  with pooling, reconnect and batching where the language allows.
+- [x] **mTLS** — OpenSSL 3.0, tested live; client SDKs in JS/TS
+  and Python (`sdk/`), with pooling, reconnect and batching.
   [docs/sdk.md](docs/sdk.md)
 - [x] **SIMD + lock-free** — `@Vector` hash, OpenSSL SHA-256 (asm), hand-built MPMC/SPSC queues.
 - [x] **io_uring** — multi-reactor opt-in `--uring` (one ring/worker, SO_REUSEPORT, batched WAL barrier + one submit per CQE batch); CI-benched 2026-12-12 (below); epoll multi stays default: same speed, ~11× less memory.
@@ -76,30 +75,27 @@ history (`bench/STATUS.md`, bad runs included) are in the lab repo
 
 ## Client SDKs
 
-Eight SDKs under `sdk/` (Erlang and Elixir counted as one lane),
-same API shape, each with its own README, example, tests and
-bench/ramp results. Every SDK includes a BEAT Protocol v2.2.1
-client (HELLO, BATCH/QUIET, PUSH, extension TLVs, structured
-errors) with v1 fallback:
+Two SDKs under `sdk/`, same API shape, each with its own README,
+example, tests and bench/ramp results. Every SDK includes a BEAT
+Protocol v2.2.1 client (HELLO, BATCH/QUIET, PUSH, extension TLVs,
+structured errors) with v1 fallback:
 
-| SDK | Path | SDK | Path |
-|---|---|---|---|
-| C#/.NET | [`sdk/csharp`](sdk/csharp) | Java | [`sdk/java`](sdk/java) |
-| Go | [`sdk/go`](sdk/go) | JS/TS | [`sdk/js`](sdk/js) |
-| Elixir | [`sdk/elixir`](sdk/elixir) | PHP | [`sdk/php`](sdk/php) |
-| Erlang | [`sdk/erlang`](sdk/erlang) | Python | [`sdk/python`](sdk/python) |
-|  |  | Ruby | [`sdk/ruby`](sdk/ruby) |
+| SDK | Path |
+|---|---|
+| JS/TS | [`sdk/js`](sdk/js) |
+| Python | [`sdk/python`](sdk/python) |
+
+SDKs ship in waves: **JS/TS + Python now**; next PHP + Java, then Go + Ruby, then C# + Erlang/Elixir. The other SDKs were removed from the tree on 2026-12-13 and archived (code intact in git history); they return in that sequence.
 
 SDK connection ramps, honest: the JS SDK held 50,000
 connections with 0 errors — but on this VM that took sharding
 across multiple client/server processes (hard fd limit 4096), so
 it is **not** a true single-server 50k proof; that needs CI or a
-host with a raised fd limit (`sdk/go/bench/run-ramp-50k.sh`,
-JS `bench/ramp.mjs --sdk-only`).
-Other SDKs held every level they attempted at lower counts
-(e.g. Java/Python to 3,000, capped by the same fd limit, not by
-the client). Per-SDK numbers, including where the SDK trails raw
-sockets: each SDK's `bench/RESULTS*.md`.
+host with a raised fd limit (JS `bench/ramp.mjs --sdk-only`).
+The Python SDK held every level it attempted at lower counts
+(to 3,000, capped by the same fd limit, not by the client).
+Per-SDK numbers, including where the SDK trails raw sockets:
+each SDK's `bench/RESULTS*.md`.
 
 ## Benchmarks — CI ramp, 2026-12-12
 
