@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 )
 
 // Pool is a bounded pool of Clients for concurrent use. A Client is
@@ -11,25 +12,29 @@ import (
 // to exactly one goroutine. This is the recommended pattern for a
 // server handling concurrent requests: size the pool to the
 // concurrency you want against beat-erlang (each in-flight operation
-// holds one connection). Pooled clients take the Linux blocking-fd
-// fast path while the process-wide budget lasts (FastPathBudget);
-// a pool larger than the budget transparently puts the excess on
-// the netpoller, so a big pool scales like raw net.Conn clients
-// instead of holding an OS thread per in-flight reply.
+// holds one connection). Pooled clients use the netpoller by
+// default: a pool is the many-goroutines shape, and measured
+// 2026-12-13 the blocking-fd transport loses there (thread wakeups
+// under contention) while it wins for sequential clients. Set
+// Options.ForceFastPath to opt pooled clients back onto the fd
+// fast path for a known-small, latency-first pool.
 //
 // Broken clients (IO/timeout/protocol failure, or explicit Close)
 // are discarded on Release and replaced lazily on the next Acquire;
 // the pool never retries an operation for you.
 type Pool struct {
+	// idle holds free clients; a nil entry is a wake-up sentinel
+	// left when a client was discarded, so a blocked acquirer
+	// retries and dials the replacement. One channel op per
+	// acquire/release on the hot path.
 	idle   chan *Client
-	slots  chan struct{}
+	total  atomic.Int64 // live clients (idle + checked out + dialing)
+	size   int
+	shut   atomic.Bool
+	dial   func(ctx context.Context) (*Client, error)
+	ping   bool
 	closed chan struct{}
 	once   sync.Once
-	mu     sync.Mutex // serializes Release vs Close drain
-	isShut bool
-	dial   func(ctx context.Context) (*Client, error)
-	size   int
-	ping   bool
 }
 
 // PoolOptions configures NewPool. Set Addr (plus Options) for the
@@ -67,20 +72,19 @@ func NewPool(opts PoolOptions) (*Pool, error) {
 			return nil, errors.New("beat: PoolOptions needs Addr or Dial")
 		}
 		addr, o := opts.Addr, opts.Options
+		if !o.ForceFastPath && !o.FastPath {
+			o.NoFastPath = true
+		}
 		dial = func(ctx context.Context) (*Client, error) {
 			return ConnectContext(ctx, addr, o)
 		}
 	}
 	p := &Pool{
 		idle:   make(chan *Client, size),
-		slots:  make(chan struct{}, size),
+		size:   size,
 		closed: make(chan struct{}),
 		dial:   dial,
-		size:   size,
 		ping:   opts.PingOnAcquire,
-	}
-	for i := 0; i < size; i++ {
-		p.slots <- struct{}{}
 	}
 	if opts.Prewarm {
 		for i := 0; i < size; i++ {
@@ -89,6 +93,7 @@ func NewPool(opts PoolOptions) (*Pool, error) {
 				p.Close()
 				return nil, err
 			}
+			p.total.Add(1)
 			p.idle <- c
 		}
 	}
@@ -99,66 +104,101 @@ func NewPool(opts PoolOptions) (*Pool, error) {
 // done, or the pool is closed (ErrClosed). Pair every successful
 // Acquire with Release, or use Do.
 func (p *Pool) Acquire(ctx context.Context) (*Client, error) {
-	select {
-	case <-p.closed:
-		return nil, ErrClosed
-	default:
-	}
-	select {
-	case <-p.slots:
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case <-p.closed:
-		return nil, ErrClosed
-	}
-	c, err := p.checkout(ctx)
-	if err != nil {
-		p.slots <- struct{}{}
-		return nil, err
-	}
-	return c, nil
+	return p.acquire(ctx, true)
 }
 
 // TryAcquire is Acquire without blocking: ErrPoolExhausted when all
 // Size clients are checked out. Dialing a fresh client (when the
-// pool has a free slot but no idle client) still blocks on connect.
+// pool is below its bound but has no idle client) still blocks on
+// connect.
 func (p *Pool) TryAcquire(ctx context.Context) (*Client, error) {
-	select {
-	case <-p.closed:
-		return nil, ErrClosed
-	default:
-	}
-	select {
-	case <-p.slots:
-	default:
-		return nil, ErrPoolExhausted
-	}
-	c, err := p.checkout(ctx)
-	if err != nil {
-		p.slots <- struct{}{}
-		return nil, err
-	}
-	return c, nil
+	return p.acquire(ctx, false)
 }
 
-// checkout runs with a slot held: reuse an idle client or dial.
-func (p *Pool) checkout(ctx context.Context) (*Client, error) {
-	select {
-	case c := <-p.idle:
-		if c.IsClosed() {
-			_ = c.Close() // free the fd; dial a replacement below
-			break
+func (p *Pool) acquire(ctx context.Context, block bool) (*Client, error) {
+	pinged := false
+	// take validates an idle client; ok=false means retry.
+	take := func(c *Client) (*Client, bool) {
+		if c == nil {
+			return nil, false // discard sentinel
 		}
-		if p.ping {
+		if c.IsClosed() {
+			_ = c.Close()
+			p.total.Add(-1)
+			return nil, false
+		}
+		if p.ping && !pinged {
+			pinged = true
 			if err := c.PingContext(ctx); err != nil {
 				_ = c.Close()
-				break
+				p.total.Add(-1)
+				return nil, false
 			}
 		}
-		return c, nil
+		return c, true
+	}
+	for {
+		if p.shut.Load() {
+			return nil, ErrClosed
+		}
+		// Fast path: idle client, or dial while below bound.
+		select {
+		case c := <-p.idle:
+			if c2, ok := take(c); ok {
+				return c2, nil
+			}
+			continue
+		default:
+		}
+		if t := p.total.Load(); t < int64(p.size) && p.total.CompareAndSwap(t, t+1) {
+			c, err := p.dial(ctx)
+			if err != nil {
+				p.total.Add(-1)
+				p.wake()
+				return nil, err
+			}
+			if p.shut.Load() {
+				_ = c.Close()
+				p.total.Add(-1)
+				return nil, ErrClosed
+			}
+			return c, nil
+		}
+		if !block {
+			return nil, ErrPoolExhausted
+		}
+		// Block until a release (client or sentinel), ctx, Close.
+		if ctx.Done() == nil {
+			select {
+			case c := <-p.idle:
+				if c2, ok := take(c); ok {
+					return c2, nil
+				}
+			case <-p.closed:
+				return nil, ErrClosed
+			}
+		} else {
+			select {
+			case c := <-p.idle:
+				if c2, ok := take(c); ok {
+					return c2, nil
+				}
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-p.closed:
+				return nil, ErrClosed
+			}
+		}
+	}
+}
+
+// wake leaves a sentinel so one blocked acquirer retries (used
+// after a discard/dial failure frees bound headroom).
+func (p *Pool) wake() {
+	select {
+	case p.idle <- nil:
 	default:
 	}
-	return p.dial(ctx)
 }
 
 // Release returns a client to the pool. A broken or closed client is
@@ -168,20 +208,27 @@ func (p *Pool) Release(c *Client) {
 	if c == nil {
 		return
 	}
-	p.mu.Lock()
-	if p.isShut || c.IsClosed() {
-		p.mu.Unlock()
+	if p.shut.Load() || c.IsClosed() {
 		_ = c.Close()
-	} else {
+		p.total.Add(-1)
+		if !p.shut.Load() {
+			p.wake()
+		}
+		return
+	}
+	p.idle <- c
+	if p.shut.Load() {
+		// Close may have drained idle before this send landed:
+		// reclaim and close one idle client so none leaks.
 		select {
-		case p.idle <- c:
-			p.mu.Unlock()
-		default: // cannot happen with correct pairing; stay safe
-			p.mu.Unlock()
-			_ = c.Close()
+		case c2 := <-p.idle:
+			if c2 != nil {
+				_ = c2.Close()
+				p.total.Add(-1)
+			}
+		default:
 		}
 	}
-	p.slots <- struct{}{}
 }
 
 // Do acquires a client, runs fn with it, and releases it. The
@@ -199,24 +246,60 @@ func (p *Pool) Do(ctx context.Context, fn func(c *Client) error) error {
 	return fn(c)
 }
 
+// Typed helpers: acquire, run one op, release. Same semantics as
+// the Client methods; the client returns to the pool even on error
+// (broken clients are discarded by Release).
+
+func (p *Pool) Get(ctx context.Context, key string) (string, bool, error) {
+	c, err := p.Acquire(ctx)
+	if err != nil {
+		return "", false, err
+	}
+	defer p.Release(c)
+	return c.Get(key)
+}
+
+func (p *Pool) Set(ctx context.Context, key, value string) error {
+	c, err := p.Acquire(ctx)
+	if err != nil {
+		return err
+	}
+	defer p.Release(c)
+	return c.Set(key, value)
+}
+
+func (p *Pool) Incr(ctx context.Context, key string) (int64, error) {
+	c, err := p.Acquire(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer p.Release(c)
+	return c.Incr(key)
+}
+
+func (p *Pool) Ping(ctx context.Context) error {
+	c, err := p.Acquire(ctx)
+	if err != nil {
+		return err
+	}
+	defer p.Release(c)
+	return c.Ping()
+}
+
 // Close shuts the pool: idle clients are closed immediately,
 // checked-out clients are closed when released, and further
 // Acquire calls return ErrClosed. Safe to call more than once.
 func (p *Pool) Close() {
 	p.once.Do(func() {
-		p.mu.Lock()
-		p.isShut = true
+		p.shut.Store(true)
 		close(p.closed)
-		var idle []*Client
 		for {
 			select {
 			case c := <-p.idle:
-				idle = append(idle, c)
-			default:
-				p.mu.Unlock()
-				for _, c := range idle {
+				if c != nil {
 					_ = c.Close()
 				}
+			default:
 				return
 			}
 		}

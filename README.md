@@ -27,7 +27,11 @@ same protocol ([docs/protocol.md](docs/protocol.md): `SET`/`GET`/`DEL`,
 `INCRBY`/`DECR`, `ADDSET`/`DELSET`/`CARD`/`MEMBERS`, `EXPIRE`/`TTL`,
 `HSET`/`HGET`/`HDEL`/`HGETALL`/`HLEN`/`HINCRBY`, cross-node
 pub/sub with `PSUBSCRIBE`/`CHANNELS`, 4096-byte v1 values and
-binary-safe 1 MiB values over `HELLO 2` framing), same durability,
+binary-safe 1 MiB values over `HELLO 2` framing), plus BEAT
+Protocol v2.2.1 binary frames ([docs/protocol-v2.md](docs/protocol-v2.md):
+HELLO negotiation, BATCH/QUIET, extension TLVs, durability and
+idempotency levels, AUTH, PUSH; v1 line protocol served on the same
+port), same durability,
 numbers published as measured,
 including where Zig loses:
 
@@ -44,7 +48,11 @@ including where Zig loses:
 - [x] **500k connections** — SO_REUSEPORT reactors, key-sharded store, work-stealing. [docs/concurrency.md](docs/concurrency.md)
 - [x] **Durable state** — WAL group commit + snapshots + RocksDB LSM; SIGKILL-safe, ~2 ms power-loss window. [docs/system-design.md](docs/system-design.md)
 - [x] **Distributed** — SWIM-lite gossip replication, CRDTs (PN-Counter, OR-Set).
-- [x] **mTLS** — OpenSSL 3.0, tested live; client SDKs in C, C#/.NET,
+- [x] **BEAT Protocol v2.2.1** — binary frames, HELLO negotiation,
+  BATCH/QUIET, extension TLVs, durability/idempotency, AUTH, PUSH;
+  v1 line protocol unchanged on the same port. All SDKs ship a v2
+  client with v1 fallback. [docs/protocol-v2.md](docs/protocol-v2.md)
+- [x] **mTLS** — OpenSSL 3.0, tested live; client SDKs in C#/.NET,
   Elixir, Erlang, Go, Java, JS/TS, PHP, Python and Ruby (`sdk/`),
   with pooling, reconnect and batching where the language allows.
   [docs/sdk.md](docs/sdk.md)
@@ -68,23 +76,26 @@ history (`bench/STATUS.md`, bad runs included) are in the lab repo
 
 ## Client SDKs
 
-Ten SDKs under `sdk/`, same API shape, each with its own README,
-example, tests and bench/ramp results:
+Eight SDKs under `sdk/` (Erlang and Elixir counted as one lane),
+same API shape, each with its own README, example, tests and
+bench/ramp results. Every SDK includes a BEAT Protocol v2.2.1
+client (HELLO, BATCH/QUIET, PUSH, extension TLVs, structured
+errors) with v1 fallback:
 
 | SDK | Path | SDK | Path |
 |---|---|---|---|
-| C | [`sdk/c`](sdk/c) | Java | [`sdk/java`](sdk/java) |
-| C#/.NET | [`sdk/csharp`](sdk/csharp) | JS/TS | [`sdk/js`](sdk/js) |
+| C#/.NET | [`sdk/csharp`](sdk/csharp) | Java | [`sdk/java`](sdk/java) |
+| Go | [`sdk/go`](sdk/go) | JS/TS | [`sdk/js`](sdk/js) |
 | Elixir | [`sdk/elixir`](sdk/elixir) | PHP | [`sdk/php`](sdk/php) |
 | Erlang | [`sdk/erlang`](sdk/erlang) | Python | [`sdk/python`](sdk/python) |
-| Go | [`sdk/go`](sdk/go) | Ruby | [`sdk/ruby`](sdk/ruby) |
+|  |  | Ruby | [`sdk/ruby`](sdk/ruby) |
 
-SDK connection ramps, honest: the C and JS SDKs held 50,000
+SDK connection ramps, honest: the JS SDK held 50,000
 connections with 0 errors — but on this VM that took sharding
 across multiple client/server processes (hard fd limit 4096), so
 it is **not** a true single-server 50k proof; that needs CI or a
-host with a raised fd limit (`sdk/c/bench/ci-ramp.sh`,
-`sdk/go/bench/run-ramp-50k.sh`, JS `bench/ramp.mjs --sdk-only`).
+host with a raised fd limit (`sdk/go/bench/run-ramp-50k.sh`,
+JS `bench/ramp.mjs --sdk-only`).
 Other SDKs held every level they attempted at lower counts
 (e.g. Java/Python to 3,000, capped by the same fd limit, not by
 the client). Per-SDK numbers, including where the SDK trails raw
@@ -189,8 +200,11 @@ registered buffers, not more rings.
   I/O are blocked in this environment; TCP carries the real traffic.
 - Erlang still wins on process isolation at scale, preemptive
   fairness (raw Zig has none), and hot code upgrades.
-- Client SDKs exist for ten languages (above); embeddable
-  language bindings (C ABI / Rust crate) are not shipped yet.
+- Client SDKs exist for the eight lanes above (Zig is
+  server/library only — no Zig or C client SDK); embeddable
+  language bindings are not shipped yet. Protocol v2 in VM
+  executor mode (`--vm`) is deferred; v2 runs on the epoll,
+  mTLS, threaded and io_uring transports.
 - Security: hard-tested both sides 2026-12-12. Before fixes Erlang
   was less safe (unauthenticated gossip + unsafe deserialization =
   remote atom exhaustion); criticals fixed both sides, now roughly
@@ -205,7 +219,8 @@ registered buffers, not more rings.
 - [docs/system-design.md](docs/system-design.md) — spec, components, data flow, durability, limits
 - [docs/vm.md](docs/vm.md) — VM variant detail
 - [docs/sdk.md](docs/sdk.md) — SDK design
-- [docs/protocol.md](docs/protocol.md) + [docs/protocol-extensions.md](docs/protocol-extensions.md) — wire protocol, `HELLO 2` framing
+- [docs/protocol.md](docs/protocol.md) + [docs/protocol-extensions.md](docs/protocol-extensions.md) — v1 wire protocol, `HELLO 2` framing
+- [docs/protocol-v2.md](docs/protocol-v2.md) + [docs/protocol-v2-design.md](docs/protocol-v2-design.md) — BEAT Protocol v2.2.1 server implementation and design
 - [docs/security.md](docs/security.md) — threat model, fixed criticals, accepted risks
 - [zig/STATUS.md](zig/STATUS.md) — current Zig state
 
@@ -213,9 +228,10 @@ registered buffers, not more rings.
 
 ```
 zig/    Zig library + server (STATUS.md = current state)
-docs/   concurrency, system-design, vm, protocol, sdk, security
-sdk/    client SDKs: c, csharp, elixir, erlang, go, java, js,
-        php, python, ruby
+docs/   concurrency, system-design, vm, protocol, protocol-v2,
+        sdk, security
+sdk/    client SDKs: csharp, elixir, erlang, go, java, js, php,
+        python, ruby
 ```
 
 ## Community & Support

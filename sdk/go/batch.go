@@ -2,7 +2,7 @@ package beat
 
 // Batch is a reusable pipeline builder: append commands, send them
 // in one write with PipelineBatch, Reset, reuse. It is the Go twin
-// of building a beat_cmd array in C (beat_cmd_set(...) etc.).
+// of building a command array by hand.
 //
 //	b := beat.NewBatch()
 //	b.Set("k", "v").Incr("visits").Get("k")
@@ -51,10 +51,6 @@ func (b *Batch) HasSet(key, member string) *Batch {
 }
 
 // Len returns the number of queued commands.
-func (b *Batch) DelSet(key, member string) *Batch {
-	b.cmds = append(b.cmds, DelSet(key, member))
-	return b
-}
 func (b *Batch) Card(key string) *Batch {
 	b.cmds = append(b.cmds, Card(key))
 	return b
@@ -65,14 +61,6 @@ func (b *Batch) Members(key string) *Batch {
 }
 func (b *Batch) Publish(channel, message string) *Batch {
 	b.cmds = append(b.cmds, Publish(channel, message))
-	return b
-}
-func (b *Batch) HSet(key, field, value string) *Batch {
-	b.cmds = append(b.cmds, HSet(key, field, value))
-	return b
-}
-func (b *Batch) HGet(key, field string) *Batch {
-	b.cmds = append(b.cmds, HGet(key, field))
 	return b
 }
 func (b *Batch) HDel(key, field string) *Batch {
@@ -110,4 +98,33 @@ func (b *Batch) Cmds() []Cmd { return b.cmds }
 // call Reset to reuse it.
 func (c *Client) PipelineBatch(b *Batch, results []Result) ([]Result, error) {
 	return c.PipelineInto(b.cmds, results)
+}
+
+func (b *Batch) IncrBy(key string, d int64) *Batch {
+	b.cmds = append(b.cmds, IncrBy(key, d))
+	return b
+}
+func (b *Batch) DelSet(key, member string) *Batch {
+	b.cmds = append(b.cmds, DelSet(key, member))
+	return b
+}
+func (b *Batch) HSet(key, field, value string) *Batch {
+	b.cmds = append(b.cmds, HSet(key, field, value))
+	return b
+}
+func (b *Batch) HGet(key, field string) *Batch {
+	b.cmds = append(b.cmds, HGet(key, field))
+	return b
+}
+
+// Add appends any Cmd (e.g. with WithOptions/Quiet).
+func (b *Batch) Add(cmd Cmd) *Batch { b.cmds = append(b.cmds, cmd); return b }
+
+// Envelope sends the batch as one BATCH frame (v2; Pipeline on v1).
+// Not a transaction: per-slot results report partial failure.
+func (c *Client) Envelope(b *Batch, results []Result) ([]Result, error) {
+	if c.wire != wireV221 {
+		return c.PipelineInto(b.cmds, results)
+	}
+	return c.execV2Into(b.cmds, results, true)
 }

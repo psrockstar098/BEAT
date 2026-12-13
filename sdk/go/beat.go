@@ -8,7 +8,7 @@
 // Client.Reconnect (opt-in, dial-only retry), *Context methods
 // (deadline/cancellation), Batch + PipelineInto (pipelining),
 // Options.TLS (mTLS), and a typed error taxonomy (Kind) in lockstep
-// with the C SDK. See docs/sdk.md.
+// with the other SDKs. See docs/sdk.md.
 //
 // Fast path (Linux): Connect takes over the socket fd and does
 // blocking read/write syscalls directly, bypassing Go's netpoller
@@ -92,11 +92,34 @@ type Options struct {
 	// connections use the net.Conn path (no blocking-fd fast
 	// path: the fd would carry ciphertext, not protocol lines).
 	TLS *tls.Config
-	// Protocol 2 negotiates HELLO 2 binary framing after
-	// dialing: values/messages may be arbitrary bytes up to
-	// 1 MiB (SetBytes/HSetBytes/PublishBytes), GET/HGET
-	// return them verbatim. 0/1 = v1 line protocol.
-	Protocol int
+	// Protocol selects wire negotiation. ProtocolAuto (0,
+	// default): BEAT v2.2.1 binary HELLO first, then HELLO 2
+	// framing, then v1 — first the server accepts. ProtocolV1
+	// (1): line protocol only. ProtocolV2 (2): v2.2.1 with
+	// HELLO 2 / v1 fallback. ProtocolHello2 (3): HELLO 2
+	// framing only. ProtocolV2Only (4): v2.2.1 or error.
+	// An auth token disables fallback below v2.2.1.
+	Protocol Protocol
+	// AuthToken is sent via AUTH after v2.2.1 HELLO. Refused
+	// over plaintext unless AllowInsecureAuth.
+	AuthToken         string
+	AllowInsecureAuth bool
+	// ClientID: stable 16-byte idempotency identity (zero =
+	// generated per Client).
+	ClientID   [16]byte
+	ClientName string
+	// FeaturesRequired bits must negotiate or Connect fails.
+	FeaturesRequired uint32
+	// v2.2.1 receive caps announced in HELLO (0 = defaults).
+	MaxFrameBodyRecv   uint32
+	MaxValueRecv       uint32
+	MaxPushPayloadRecv uint32
+	// OnPush receives v2.2.1 pub/sub deliveries demuxed from
+	// the reply stream (same-connection Subscribe).
+	OnPush func(Push)
+	// OnReconnect runs after Reconnect renegotiates and
+	// resubscribes. Never replays writes.
+	OnReconnect func(c *Client) error
 }
 
 type Client struct {
@@ -109,13 +132,42 @@ type Client struct {
 	wbuf    []byte
 	lineBuf []byte // only for replies longer than rbuf
 
-	timeout    time.Duration
+	timeout     time.Duration
 	deadlineAt  time.Time // net.Conn path only
 	deadlineOps uint32    // refreshDeadline amortization counter
-	closed     bool
-	v2         bool    // HELLO 2 negotiated
-	addr       string  // for Reconnect
-	opts       Options // for Reconnect
+	closed      bool
+	v2          bool // HELLO 2 negotiated
+	wire        wireKind
+	hello       *HelloInfo // v2.2.1 session, nil otherwise
+	clientID    [16]byte
+	inBuf       []byte
+	inLo, inHi  int
+	subBuf      []byte
+	pushCh      chan Push
+	pushQueue   []Push
+	pushDropped int64
+	subs        []sub
+	// Prepared-frame cache (v2.2.1): last command per kind, reused
+	// when the same kind+key+value repeats (already validated).
+	cache221 [kindCount]struct {
+		cmd   Cmd
+		frame []byte
+		valid bool
+	}
+	// Prepared-pipeline cache (v2.2.1): last sequence per shape.
+	pipe221Cmds   []Cmd
+	pipe221Frame  []byte
+	batch221Cmds  []Cmd
+	batch221Frame []byte
+	// Borrowed-result arena + reply scratch (reused, never retained
+	// by owned results).
+	pending  []pendingVal
+	nonQuiet []int
+	// noCompact: borrowed results alias inBuf; readMoreV2 must
+	// rotate to a fresh buffer instead of compacting over them.
+	noCompact bool
+	addr      string  // for Reconnect
+	opts      Options // for Reconnect
 
 	// Prepared-line cache: last command built per kind, reused when
 	// the same kind+key+value repeats (already validated).
@@ -145,81 +197,100 @@ func ConnectOptions(addr string, opts Options) (*Client, error) {
 // mTLS, the handshake). Dial failures are KindIO/KindTimeout;
 // handshake failures are KindTLS.
 func ConnectContext(ctx context.Context, addr string, opts Options) (*Client, error) {
-	d := net.Dialer{Timeout: opts.Timeout}
-	conn, err := d.DialContext(ctx, "tcp", addr)
-	if err != nil {
-		if cerr := ctx.Err(); cerr != nil {
-			return nil, cerr
-		}
-		return nil, wrapIO(err)
-	}
-	if tcp, ok := conn.(*net.TCPConn); ok {
-		_ = tcp.SetNoDelay(true)
-	}
-	if opts.TLS != nil {
-		cfg := opts.TLS.Clone()
-		if cfg.ServerName == "" {
-			if host, _, err := net.SplitHostPort(addr); err == nil {
-				cfg.ServerName = host
-			}
-		}
-		tconn := tls.Client(conn, cfg)
-		if opts.Timeout > 0 {
-			_ = tconn.SetDeadline(time.Now().Add(opts.Timeout))
-		}
-		if err := tconn.HandshakeContext(ctx); err != nil {
-			_ = conn.Close()
-			if cerr := ctx.Err(); cerr != nil {
-				return nil, cerr
-			}
-			return nil, fmt.Errorf("%w: %w", ErrTLS, err)
-		}
-		_ = tconn.SetDeadline(time.Time{})
-		conn = tconn
-	}
 	c := &Client{
-		conn:    conn,
-		fd:      -1,
-		wbuf:    make([]byte, 0, 512),
-		timeout: opts.Timeout,
-		addr:    addr,
-		opts:    opts,
+		fd:       -1,
+		wbuf:     make([]byte, 0, 512),
+		inBuf:    make([]byte, 8192),
+		timeout:  opts.Timeout,
+		addr:     addr,
+		opts:     opts,
+		clientID: opts.ClientID,
 	}
-	if opts.TLS == nil && !opts.NoFastPath && acquireFastSlot(opts.ForceFastPath || opts.FastPath) {
-		if fd, ok := fastFd(conn, opts.Timeout, opts.BusyPollMicros); ok {
-			// fastFd dup'd the socket and switched it to blocking
-			// mode; the original net.Conn shares the file status
-			// flags and must not be used again.
-			_ = conn.Close()
-			c.conn = nil
-			c.fd = fd
-			c.fastSlot = true
-		} else {
-			releaseFastSlot()
-		}
-	}
-	if opts.Protocol == 2 {
-		// HELLO 2 handshake in v1 framing, then framed.
-		c.refreshDeadline()
-		if err := c.writeAll([]byte("HELLO 2\n")); err != nil {
-			_ = c.closeTransport()
-			return nil, wrapIO(err)
-		}
-		line, err := c.readLine()
+	dial := func() error {
+		_ = c.closeTransport()
+		c.inLo, c.inHi = 0, 0
+		c.lo, c.hi = 0, 0
+		c.v2 = false
+		c.wire = wireV1
+		c.hello = nil
+		d := net.Dialer{Timeout: opts.Timeout}
+		conn, err := d.DialContext(ctx, "tcp", addr)
 		if err != nil {
-			_ = c.closeTransport()
-			return nil, wrapIO(err)
-		}
-		if string(line) != "+HELLO 2" {
-			_ = c.closeTransport()
-			if res := parseReply(kindPing, line); res.Err != nil {
-				return nil, res.Err
+			if cerr := ctx.Err(); cerr != nil {
+				return cerr
 			}
-			return nil, ErrProtocol
+			return wrapIO(err)
 		}
-		c.v2 = true
+		if tcp, ok := conn.(*net.TCPConn); ok {
+			_ = tcp.SetNoDelay(true)
+		}
+		if opts.TLS != nil {
+			cfg := opts.TLS.Clone()
+			if cfg.ServerName == "" {
+				if host, _, err := net.SplitHostPort(addr); err == nil {
+					cfg.ServerName = host
+				}
+			}
+			tconn := tls.Client(conn, cfg)
+			if opts.Timeout > 0 {
+				_ = tconn.SetDeadline(time.Now().Add(opts.Timeout))
+			}
+			if err := tconn.HandshakeContext(ctx); err != nil {
+				_ = conn.Close()
+				if cerr := ctx.Err(); cerr != nil {
+					return cerr
+				}
+				return fmt.Errorf("%w: %w", ErrTLS, err)
+			}
+			_ = tconn.SetDeadline(time.Time{})
+			conn = tconn
+		}
+		c.conn = conn
+		c.fd = -1
+		c.deadlineAt = time.Time{}
+		if opts.TLS == nil && !opts.NoFastPath && acquireFastSlot(opts.ForceFastPath || opts.FastPath) {
+			if fd, ok := fastFd(conn, opts.Timeout, opts.BusyPollMicros); ok {
+				_ = conn.Close()
+				c.conn = nil
+				c.fd = fd
+				c.fastSlot = true
+			} else {
+				releaseFastSlot()
+			}
+		}
+		return nil
+	}
+	if err := dial(); err != nil {
+		return nil, err
+	}
+	if err := c.negotiate(ctx, dial); err != nil {
+		_ = c.closeTransport()
+		return nil, err
 	}
 	return c, nil
+}
+
+// hello2Handshake performs the HELLO 2 upgrade on the current
+// transport (interim binary framing, docs/protocol.md).
+func (c *Client) hello2Handshake() error {
+	restore := c.setProbeDeadline(c.probeTimeout())
+	defer restore()
+	if err := c.writeAll([]byte("HELLO 2\n")); err != nil {
+		return wrapIO(err)
+	}
+	line, err := c.readLine()
+	if err != nil {
+		return wrapIO(err)
+	}
+	if string(line) != "+HELLO 2" {
+		if res := parseReply(kindPing, line); res.Err != nil {
+			return res.Err
+		}
+		return ErrProtocol
+	}
+	c.v2 = true
+	c.wire = wireHello2
+	return nil
 }
 
 // Close sends QUIT best-effort and closes the connection. Safe to
@@ -229,7 +300,12 @@ func (c *Client) Close() error {
 	if !c.closed {
 		c.closed = true
 		c.refreshDeadline()
-		if c.v2 {
+		if c.wire == wireV221 {
+			restore := c.setProbeDeadline(2 * time.Second)
+			_ = c.writeAll(appendFrame(nil, opQuit, 0, nil, nil, 0, false, nil))
+			_, _ = c.readReplyV221()
+			restore()
+		} else if c.v2 {
 			// Framed QUIT, no reply.
 			_ = c.writeAll([]byte{0, 0, 0, 10, 1, 0, 0, 0, 4, 'Q', 'U', 'I', 'T'})
 		} else {
@@ -359,6 +435,20 @@ const (
 	kindHLen
 	kindHIncrBy
 	kindChannels
+	kindDecrBy
+	kindSetCtr
+	kindSetEx
+	kindAddSetEx
+	kindSubscribe
+	kindPSubscribe
+	kindUnsubscribe
+	kindStats
+	kindAuth
+	kindQuit
+	kindCancel
+	kindScan
+	kindMGet
+	kindMSet
 	kindCount
 )
 
@@ -369,9 +459,19 @@ type Cmd struct {
 	value  string
 	field  string // hash field / channels pattern
 	num    int64  // expire seconds / incrby+hincrby delta
-	raw    string // binary value (hasRaw), HELLO 2 only
+	raw    string // binary value (hasRaw), HELLO 2 / v2.2.1
 	hasRaw bool
+	// v2.2.1 extensions:
+	ttlMs  int64
+	cursor uint64
+	count  uint32
+	keys   []string
+	pairs  []Pair
+	opts   OpOptions
 }
+
+// Pair is one MSET key/value.
+type Pair struct{ Key, Value string }
 
 func Ping() Cmd                     { return Cmd{kind: kindPing} }
 func Get(key string) Cmd            { return Cmd{kind: kindGet, key: key} }
@@ -418,8 +518,43 @@ func HIncrBy(key, field string, delta int64) Cmd {
 // Channels lists channels with exact subscribers; pattern ""
 // means no filter.
 func Channels(pattern string) Cmd { return Cmd{kind: kindChannels, field: pattern} }
+func PingPayload(p []byte) Cmd {
+	return Cmd{kind: kindPing, raw: string(p), hasRaw: true}
+}
+func DecrBy(key string, delta int64) Cmd {
+	return Cmd{kind: kindDecrBy, key: key, num: delta}
+}
+func SetCtr(key string, value int64) Cmd {
+	return Cmd{kind: kindSetCtr, key: key, num: value}
+}
+func MembersPage(key string, cursor uint64, count uint32) Cmd {
+	return Cmd{kind: kindMembers, key: key, cursor: cursor, count: count}
+}
+func ExpireMs(key string, ttlMs int64) Cmd {
+	return Cmd{kind: kindExpire, key: key, ttlMs: ttlMs}
+}
+func SetEx(key, value string, ttlMs int64) Cmd {
+	return Cmd{kind: kindSetEx, key: key, value: value, ttlMs: ttlMs}
+}
+func AddSetEx(key, member string, ttlMs int64) Cmd {
+	return Cmd{kind: kindAddSetEx, key: key, value: member, ttlMs: ttlMs}
+}
+func SubscribeCmd(channel string) Cmd { return Cmd{kind: kindSubscribe, key: channel} }
+func PSubscribeCmd(pattern string) Cmd {
+	return Cmd{kind: kindPSubscribe, key: pattern}
+}
+func UnsubscribeCmd(channel string) Cmd {
+	return Cmd{kind: kindUnsubscribe, key: channel}
+}
+func Stats() Cmd           { return Cmd{kind: kindStats} }
+func Cancel(id uint32) Cmd { return Cmd{kind: kindCancel, num: int64(id)} }
+func Scan(prefix string, cursor uint64, count uint32) Cmd {
+	return Cmd{kind: kindScan, key: prefix, cursor: cursor, count: count}
+}
+func MGet(keys ...string) Cmd { return Cmd{kind: kindMGet, keys: keys} }
+func MSet(pairs ...Pair) Cmd  { return Cmd{kind: kindMSet, pairs: pairs} }
 
-var cmdPrefix = [...]string{
+var cmdPrefix = [kindCount]string{
 	kindPing:     "PING\n",
 	kindGet:      "GET ",
 	kindSet:      "SET ",
@@ -445,7 +580,7 @@ var cmdPrefix = [...]string{
 }
 
 // cmdVerb is the bare verb for frame encoding.
-var cmdVerb = [...]string{
+var cmdVerb = [kindCount]string{
 	kindPing: "PING", kindGet: "GET", kindSet: "SET", kindDel: "DEL",
 	kindIncr: "INCR", kindAddSet: "ADDSET", kindHasSet: "HASSET",
 	kindDelSet: "DELSET", kindCard: "CARD", kindMembers: "MEMBERS",
@@ -470,6 +605,13 @@ func validValue(v string) bool {
 }
 
 func appendCmd(buf []byte, cmd Cmd) ([]byte, error) {
+	if cmd.kind >= kindDecrBy || cmd.opts.Quiet ||
+		cmd.opts.Durability != DurabilityServerDefault ||
+		cmd.opts.Deadline > 0 || len(cmd.opts.IdempotencyKey) > 0 {
+		return buf, &Error{State: NotExecuted,
+			Message: "operation requires protocol v2.2.1",
+			cause:   ErrUnsupported, kind: KindProtocol}
+	}
 	if cmd.hasRaw {
 		return buf, ErrInvalidToken // binary values need Protocol 2
 	}
@@ -555,6 +697,13 @@ func appendCmd(buf []byte, cmd Cmd) ([]byte, error) {
 // values (hasRaw) up to 1 MiB; string values are sent as-is
 // (UTF-8 bytes) up to 1 MiB; tokens stay printable 1..256.
 func appendFrameCmd(buf []byte, cmd Cmd) ([]byte, error) {
+	if cmd.kind >= kindDecrBy || cmd.opts.Quiet ||
+		cmd.opts.Durability != DurabilityServerDefault ||
+		cmd.opts.Deadline > 0 || len(cmd.opts.IdempotencyKey) > 0 {
+		return buf, &Error{State: NotExecuted,
+			Message: "operation requires protocol v2.2.1",
+			cause:   ErrUnsupported, kind: KindProtocol}
+	}
 	args := make([]string, 0, 4)
 	args = append(args, cmdVerb[cmd.kind])
 	token := func(t string) error {
@@ -651,6 +800,13 @@ type Result struct {
 	// GET/HGET; Value mirrors it as a string).
 	Items []string
 	Bytes []byte
+	// v2.2.1 extensions:
+	Bool               bool
+	Array              []Value
+	Map                map[string]Value
+	Cursor             uint64
+	DurabilityAchieved int // 0-3, -1 = not reported
+	Deduped            bool
 }
 
 // truncateLine caps reply bytes echoed in protocol errors
@@ -943,6 +1099,9 @@ func (c *Client) PipelineInto(cmds []Cmd, results []Result) ([]Result, error) {
 	if c.closed {
 		return nil, ErrClosed
 	}
+	if c.wire == wireV221 {
+		return c.execV2Into(cmds, results, false)
+	}
 	buf := c.pipeBytes
 	if !cmdsEqual(c.pipeCmds, cmds) {
 		buf = c.wbuf[:0]
@@ -985,6 +1144,39 @@ func (c *Client) PipelineInto(cmds []Cmd, results []Result) ([]Result, error) {
 func (c *Client) one(cmd Cmd) (Result, error) {
 	if c.closed {
 		return Result{}, ErrClosed
+	}
+	if c.wire == wireV221 {
+		// Prepared-frame cache: repeated same command reuses the
+		// encoded frame (already validated).
+		ent := &c.cache221[cmd.kind]
+		if ent.valid && !cmd.opts.Quiet && cmdEqual(ent.cmd, cmd) {
+			c.refreshDeadline()
+			if err := c.writeAll(ent.frame); err != nil {
+				c.closed = true
+				return Result{}, clientErr(Kind(err), MaybeCommitted, "write failed", wrapIO(err))
+			}
+			f, err := c.readReplyV221()
+			if err != nil {
+				c.closed = true
+				return Result{}, clientErr(Kind(err), MaybeCommitted, "read failed", wrapIO(err))
+			}
+			var r Result
+			resultFromFrame(cmd, f, &r)
+			return r, r.Err
+		}
+		var cmds [1]Cmd
+		var res [1]Result
+		cmds[0] = cmd
+		out, err := c.execV2Into(cmds[:], res[:], false)
+		if err != nil {
+			return Result{}, err
+		}
+		if !cmd.opts.Quiet {
+			ent.cmd = cmd
+			ent.frame = append(ent.frame[:0], c.wbuf...)
+			ent.valid = true
+		}
+		return out[0], out[0].Err
 	}
 	simple := !c.v2 && cmd.field == "" && !cmd.hasRaw && cmd.num == 0
 	ent := &c.cache[cmd.kind]
@@ -1038,6 +1230,13 @@ func (c *Client) GetBytes(key string, buf []byte) ([]byte, bool, error) {
 }
 
 func (c *Client) getBytesCmd(cmd Cmd, buf []byte) ([]byte, bool, error) {
+	if c.wire == wireV221 {
+		r, err := c.one(cmd)
+		if err != nil || !r.Found {
+			return buf, r.Found, err
+		}
+		return append(buf, r.Bytes...), true, nil
+	}
 	r, err := c.one(cmd)
 	if err != nil {
 		return buf, false, err
@@ -1094,15 +1293,53 @@ func (c *Client) Members(key string) ([]string, error) {
 	return r.Items, err
 }
 
+// MembersPage pages a set on v2.2.1 (cursor 0 first, then
+// Result.Cursor until 0). count is a maximum page size.
+func (c *Client) MembersPage(key string, cursor uint64, count uint32) (Result, error) {
+	return c.one(MembersPage(key, cursor, count))
+}
+
 // Expire reports whether the key existed.
 func (c *Client) Expire(key string, seconds int64) (bool, error) {
 	r, err := c.one(Expire(key, seconds))
+	if c.wire == wireV221 {
+		return r.Bool, err
+	}
 	return r.Found, err
+}
+
+// ExpireMs sets a millisecond TTL (v2.2.1; rounds up to seconds
+// on v1/HELLO 2).
+func (c *Client) ExpireMs(key string, ttlMs int64) (bool, error) {
+	if c.wire != wireV221 {
+		return c.Expire(key, (ttlMs+999)/1000)
+	}
+	r, err := c.one(ExpireMs(key, ttlMs))
+	return r.Bool, err
 }
 
 func (c *Client) TTL(key string) (int64, error) {
 	r, err := c.one(TTL(key))
-	return r.Total, err
+	if err != nil {
+		return 0, err
+	}
+	if c.wire == wireV221 && r.Total >= 0 {
+		return r.Total / 1000, nil
+	}
+	return r.Total, nil
+}
+
+// TTLms returns remaining TTL in milliseconds; -1 = no expiry,
+// -2 = no such key.
+func (c *Client) TTLms(key string) (int64, error) {
+	r, err := c.one(TTL(key))
+	if err != nil {
+		return 0, err
+	}
+	if c.wire == wireV221 || r.Total < 0 {
+		return r.Total, nil
+	}
+	return r.Total * 1000, nil
 }
 
 func (c *Client) IncrBy(key string, delta int64) (int64, error) {
@@ -1151,6 +1388,13 @@ func (c *Client) HGetAll(key string) (map[string]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	if r.Map != nil {
+		out := make(map[string]string, len(r.Map))
+		for k, v := range r.Map {
+			out[k] = string(v.Bytes)
+		}
+		return out, nil
+	}
 	out := make(map[string]string, len(r.Items)/2)
 	for i := 0; i+1 < len(r.Items); i += 2 {
 		out[r.Items[i]] = r.Items[i+1]
@@ -1180,6 +1424,17 @@ func (c *Client) Channels(pattern string) ([]string, error) {
 // buffer (no string-concat allocation). Same validation and errors.
 
 func (c *Client) oneBytes(kind cmdKind, key, value []byte) (Result, error) {
+	if c.wire == wireV221 {
+		cmd := Cmd{kind: kind, key: string(key)}
+		if value != nil {
+			if kind == kindSet {
+				cmd.raw, cmd.hasRaw = string(value), true
+			} else {
+				cmd.value = string(value)
+			}
+		}
+		return c.one(cmd)
+	}
 	if c.v2 {
 		// Binary value for SET; token value otherwise.
 		cmd := Cmd{kind: kind, key: string(key)}
@@ -1221,6 +1476,9 @@ func (c *Client) oneBytes(kind cmdKind, key, value []byte) (Result, error) {
 
 // GetKeyBytes is GetBytes with a []byte key.
 func (c *Client) GetKeyBytes(key, buf []byte) ([]byte, bool, error) {
+	if c.wire == wireV221 {
+		return c.getBytesCmd(Get(string(key)), buf)
+	}
 	if !validTokenBytes(key) {
 		return buf, false, ErrInvalidToken
 	}
@@ -1257,7 +1515,7 @@ func cmdsEqual(a, b []Cmd) bool {
 		return false
 	}
 	for i := range a {
-		if a[i] != b[i] {
+		if !cmdEqual(a[i], b[i]) {
 			return false
 		}
 	}
@@ -1268,4 +1526,35 @@ func cmdsEqual(a, b []Cmd) bool {
 // the pipeline reads complete replies via readReply).
 func parseReplyInto(kind cmdKind, line []byte, r *Result) {
 	*r = parseReply(kind, line)
+}
+
+func cmdEqual(a, b Cmd) bool {
+	if a.kind != b.kind || a.key != b.key || a.value != b.value ||
+		a.field != b.field || a.num != b.num || a.raw != b.raw ||
+		a.hasRaw != b.hasRaw || a.ttlMs != b.ttlMs ||
+		a.cursor != b.cursor || a.count != b.count ||
+		a.opts.Durability != b.opts.Durability || a.opts.Quiet != b.opts.Quiet ||
+		a.opts.Deadline != b.opts.Deadline ||
+		len(a.keys) != len(b.keys) || len(a.pairs) != len(b.pairs) ||
+		len(a.opts.IdempotencyKey) != len(b.opts.IdempotencyKey) ||
+		len(a.opts.TraceID) != len(b.opts.TraceID) {
+		return false
+	}
+	if len(a.opts.IdempotencyKey) > 0 && !bytes.Equal(a.opts.IdempotencyKey, b.opts.IdempotencyKey) {
+		return false
+	}
+	if len(a.opts.TraceID) > 0 && !bytes.Equal(a.opts.TraceID, b.opts.TraceID) {
+		return false
+	}
+	for i := range a.keys {
+		if a.keys[i] != b.keys[i] {
+			return false
+		}
+	}
+	for i := range a.pairs {
+		if a.pairs[i] != b.pairs[i] {
+			return false
+		}
+	}
+	return true
 }

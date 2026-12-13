@@ -1,7 +1,7 @@
 # BEAT Python SDK
 
 Zero-dependency Python ≥ 3.9 client, sync + asyncio, in lockstep with
-[`sdk/go`](../go), [`sdk/c`](../c) and [`sdk/js`](../js) (design:
+[`sdk/go`](../go) and [`sdk/js`](../js) (design:
 [`docs/sdk.md`](../../docs/sdk.md), wire protocol:
 [`docs/protocol.md`](../../docs/protocol.md)).
 
@@ -47,7 +47,7 @@ Keys/values/members/channels accept `bytes` (fast path) or `str`.
 `get`/`members` return `bytes` (`None` for a missing key); pass
 `decode_responses=True` for `str`.
 
-## API parity with Go/C/JS
+## API parity with Go/JS
 
 | Pattern | Python |
 |---|---|
@@ -56,7 +56,7 @@ Keys/values/members/channels accept `bytes` (fast path) or `str`.
 | Generic | `client.command(name, *args)` sends any protocol verb; `-ERR` surfaces as `ServerError`, never faked locally |
 | Pool | `Pool(size=, prewarm=, ping_on_acquire=)`, `pool.do(fn)`, `pool.checkout()`, `acquire(timeout=)` (`0` → `PoolExhausted`), `try_acquire()`; `AsyncPool` twin |
 | Reconnect | `connect_with_backoff(...)`, `client.reconnect(backoff)` — dial-only, never replays writes |
-| Deadlines | `timeout` bounds connect + each operation; expiry kills the connection (reply stream desync), parity with Go/C |
+| Deadlines | `timeout` bounds connect + each operation; expiry kills the connection (reply stream desync), parity with Go |
 | Pipeline | `client.pipeline([(name, *args), ...])` or reusable `Batch` + `pipeline_batch`; invalid token anywhere ⇒ nothing sent; per-command results, `-ERR` as `ServerError` in place, IO failure raises `PipelineError` with `.results` received so far |
 | mTLS | `tls_ca=/tls_cert=/tls_key=/server_hostname=` (or your own `ssl_context=`) for a server started with `--tls-cert/--tls-key/--tls-ca`; TLS ≥ 1.2, verify on by default |
 | Errors | `BeatError.kind`: `invalid_token`, `server` (`ServerError.server_message`), `io`, `timeout`, `closed`, `protocol`, `pool_exhausted`, `tls`, `canceled`; classify with `beat.kind(err)`, redial decision with `beat.dial_retryable(err)` |
@@ -98,3 +98,44 @@ BEAT_ADDR=127.0.0.1:5555 python3 bench/bench.py --ramp    # bench + conn ramp
 
 Install: copy `beat.py` onto your path, or `pip install .`
 (`pyproject.toml`, no dependencies).
+
+## Protocol v2.2.1 (`beat_v2`)
+
+Binary framing per the v2.2.1 spec (8-byte header, HELLO negotiation with
+directional limits, BATCH envelope, QUIET, PUSH with per-channel seq/epoch,
+extension TLVs for durability L0–L3 / deadline / idempotency, structured
+errors). Stdlib only, sync `ClientV2`/`PoolV2` and asyncio
+`AsyncClientV2`/`AsyncPoolV2`. The v1 client above is unchanged;
+`connect_auto` falls back to it only with `allow_v1_fallback=True` (never
+silently with an auth token).
+
+```python
+from beat_v2 import ClientV2, BatchV2, idempotency_key
+
+c = ClientV2.connect(addr="127.0.0.1:5555", decode="utf8")
+c.set("greeting", "hello")                 # binary-safe, up to 1MiB
+v = c.get("greeting")                      # "hello" | None (bytes by default)
+c.set("k", "v", durability=3)              # L3 WAL_FSYNCED ack
+c.incrby("visits", 1, idempotency_key=idempotency_key())
+results = c.batch(BatchV2().get("greeting").incr("visits"))
+sub = c.subscribe("news")
+msg = sub.poll(timeout=5)                  # {channel, seq, epoch, message, gap}
+```
+
+Errors are `BeatV2Error`/`ServerErrorV2` with `code`, `code_name`,
+`execution_state`, `maybe_committed`, `retryable`, `details`. Mutations are
+never auto-retried; reconnect redials + HELLO + resubscribes only. BATCH is
+an envelope with one WAL barrier, **not** a transaction. AUTH is refused
+over plaintext unless `allow_insecure_auth=True` (loopback dev); mTLS via
+`tls_ca`/`tls_cert`/`tls_key`.
+
+Performance: hot ops reuse prepared frames; pipeline/batch results are
+lazy — `(ok, value)` entries materialize on first access from borrowed
+reply bytes, so completing a pipeline allocates no per-op tuples and
+decodes nothing until read (entries cache; assigning `results[i]`
+replaces an entry). Asyncio writes coalesce per tick only under real
+concurrency (peak ≥16 in-flight); async pool hot ops round-robin.
+
+Tests: `python3 -m unittest test_beat_v2`. Real server:
+`BEAT_ADDR=127.0.0.1:5555 python3 test_real_v2.py`. Bench vs raw:
+`python3 bench/bench_v2.py` (see `bench/RESULTS-v2.md`).
