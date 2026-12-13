@@ -16,7 +16,7 @@ connections held, 0 errors** (CI, 2026-12-12).
 
 </div>
 
-This is the **release repository**: only the Zig library and the C/Go
+This is the **release repository**: only the Zig library and the C/Go/JS
 SDKs. Development, the Erlang reference implementation, and the
 benchmark harness live in
 [beat-erlang](https://github.com/psrockstar098/beat-erlang), the
@@ -28,9 +28,10 @@ here as a release.
 - [x] **Actors + supervision** — self-healing restarts; VM variant adds WASM isolation, fuel budgets, hot-swap. [docs/vm.md](docs/vm.md)
 - [x] **500k connections** — SO_REUSEPORT reactors, key-sharded store, work-stealing. [docs/concurrency.md](docs/concurrency.md)
 - [x] **Durable state** — WAL group commit + snapshots + RocksDB LSM; SIGKILL-safe, ~2 ms power-loss window. [docs/system-design.md](docs/system-design.md)
-- [x] **Distributed** — SWIM-lite gossip replication, CRDTs (G-Counter, OR-Set).
-- [x] **mTLS** — OpenSSL 3.0, tested live; C and Go SDKs with pooling, reconnect, batching. [docs/sdk.md](docs/sdk.md)
+- [x] **Distributed** — SWIM-lite gossip replication, CRDTs (PN-Counter, OR-Set).
+- [x] **mTLS** — OpenSSL 3.0, tested live; C, Go and JS SDKs with pooling, reconnect, batching. [docs/sdk.md](docs/sdk.md)
 - [x] **SIMD + lock-free** — `@Vector` hash, OpenSSL SHA-256 (asm), hand-built MPMC/SPSC queues.
+- [x] **Protocol** — [docs/protocol.md](docs/protocol.md): `INCRBY`/`DECR`, `ADDSET`/`DELSET`/`CARD`/`MEMBERS`, `EXPIRE`/`TTL`, pub/sub, 4096-byte values; `--lsm` opt-in, `--no-wal` ephemeral.
 - [x] **io_uring** — multi-reactor opt-in `--uring`; epoll multi stays default: same speed, ~11× less memory.
 
 ## Quick Start
