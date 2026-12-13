@@ -97,6 +97,25 @@ The Python SDK held every level it attempted at lower counts
 Per-SDK numbers, including where the SDK trails raw sockets:
 each SDK's `bench/RESULTS*.md`.
 
+SDK speed, 2026-12-13 optimize pass (interleaved median-of-5, 0 errors;
+full method/tables in each SDK's bench results). Two raw baselines,
+never mixed: per-op raw (one round trip per op) and competent
+same-shape raw (optimally batched, bare values).
+
+- **Python** (real server, loopback): vs per-op raw, 10/10 app shapes
+  ≥5× — write pipeline 27.80×, mixed 18.68×, pipeline-100 17.68×,
+  gather-256 17.31×, batch-100 16.03×, pool 11.63×, pubsub 9.26×;
+  sequential parity. Vs competent same-shape raw: 0.66–1.27×.
+  RSS 24–33 MiB. Tests 58 pass, 1 skipped.
+- **JS/TS** (mock v2 server, client overhead): Node vs per-op raw —
+  pipeline-1000 398,246 ops/s (6.51×), concurrent-1024 230,413
+  (5.21×), batch-100 231,500 (5.09×), pool 193,035 (4.86×);
+  sequential parity. Vs competent same-shape raw: 0.86–1.03× outside
+  pool (1.79×). Tests Node 60/60, Bun v2 34/34.
+
+Honest: 10×/15× vs an optimally batched same-shape raw client is not
+proven and is not claimed; the huge multiples are vs per-op raw.
+
 ## Benchmarks — CI ramp, 2026-12-12 — CI ramp, 2026-12-12
 
 Run [48983438623](https://github.com/psrockstar098/beat-erlang/actions/runs/48983438623),
