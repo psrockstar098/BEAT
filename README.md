@@ -2,26 +2,36 @@
 
 # Beat
 
-### Erlang-class actors, distribution, and self-healing — in Zig, at a fraction of the memory.
+### Erlang-class actors, distribution, and self-healing — in Zig, at 1/20 the memory.
 
 Beat is a distributed actor/state library in Zig, built to beat Erlang
 on availability, distribution, self-healing restarts, and hundreds of
 thousands of concurrent connections. Measured, not claimed:
-**114,215 ops/s at 350,000 connections and 110,830 ops/s at 500,000
-connections held, 0 errors** (CI, 2026-12-12).
+**500,000 connections held, 96,877 ops/s, 0 errors** — and at 350k,
+~2.7× Erlang's throughput at ~1/20 its memory, same run, same machine.
 
+[![CI](https://github.com/psrockstar098/beat-erlang/actions/workflows/bench.yml/badge.svg)](https://github.com/psrockstar098/beat-erlang/actions/workflows/bench.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Zig](https://img.shields.io/badge/zig-0.17.1-orange.svg)](https://ziglang.org)
-[![Stars](https://img.shields.io/github/stars/psrockstar098/BEAT?style=social)](https://github.com/psrockstar098/BEAT/stargazers)
+[![Stars](https://img.shields.io/github/stars/psrockstar098/beat-erlang?style=social)](https://github.com/psrockstar098/beat-erlang/stargazers)
 
 </div>
 
-This is the **release repository**: only the Zig library and the C/Go/JS
-SDKs. Development, the Erlang reference implementation, and the
-benchmark harness live in
-[beat-erlang](https://github.com/psrockstar098/beat-erlang), the
-dev/test lab. Work is built and verified there first, then pushed
-here as a release.
+One distributed key-value/echo program, four ways, one benchmark —
+same protocol ([docs/protocol.md](docs/protocol.md): `SET`/`GET`/`DEL`,
+`INCRBY`/`DECR`, `ADDSET`/`DELSET`/`CARD`/`MEMBERS`, `EXPIRE`/`TTL`,
+`HSET`/`HGET`/`HDEL`/`HGETALL`/`HLEN`/`HINCRBY`, cross-node
+pub/sub with `PSUBSCRIBE`/`CHANNELS`, 4096-byte v1 values and
+binary-safe 1 MiB values over `HELLO 2` framing), same durability,
+numbers published as measured,
+including where Zig loses:
+
+| Variant | What it is |
+|---|---|
+| Zig single | Raw Zig, one core (`--workers 1`) |
+| Zig multi | Raw Zig, all cores (`--workers auto`, default) |
+| Zig VM | Same program as WASM actors on [zwasm](https://github.com/zwasm/zwasm) (`--vm`) — isolation, fuel budgets, hot-swap |
+| Erlang | OTP reference implementation |
 
 ## Features
 
@@ -31,8 +41,7 @@ here as a release.
 - [x] **Distributed** — SWIM-lite gossip replication, CRDTs (PN-Counter, OR-Set).
 - [x] **mTLS** — OpenSSL 3.0, tested live; C, Go and JS SDKs with pooling, reconnect, batching. [docs/sdk.md](docs/sdk.md)
 - [x] **SIMD + lock-free** — `@Vector` hash, OpenSSL SHA-256 (asm), hand-built MPMC/SPSC queues.
-- [x] **Protocol** — [docs/protocol.md](docs/protocol.md): `INCRBY`/`DECR`, `ADDSET`/`DELSET`/`CARD`/`MEMBERS`, `EXPIRE`/`TTL`, pub/sub, 4096-byte values; `--lsm` opt-in, `--no-wal` ephemeral.
-- [x] **io_uring** — multi-reactor opt-in `--uring`; epoll multi stays default: same speed, ~11× less memory.
+- [x] **io_uring** — multi-reactor opt-in `--uring` (one ring/worker, SO_REUSEPORT, batched WAL barrier + one submit per CQE batch); CI-benched 2026-12-12 (below); epoll multi stays default: same speed, ~11× less memory.
 
 ## Quick Start
 
@@ -44,71 +53,163 @@ cd zig && zig build -j2
 ./zig-out/bin/beat-zig --vm --port 5555 --data-dir /tmp/beat-zig        # VM actors
 ```
 
-Protocol: `PING`, `SET`/`GET`/`DEL`, `INCR`, `ADDSET`/`HASSET`,
-`CRASH`, `QUIT` over TCP. SDKs: [sdk/c](sdk/c/README.md),
-[sdk/go](sdk/go/README.md).
+```sh
+# Erlang reference (OTP 25+)
+cd apps/erlang && make && make test
+bash run.sh --port 5556 --data-dir /tmp/beat-erl
+
+# Benchmark all four: 1k/5k/10k/30k/50k/80k/100k/150k/200k/350k
+bash bench/run.sh compare
+```
+
+Tests: Zig unit 49 passed, 3 skipped; Erlang eunit 11/11; smoke suites
+`./zig-out/bin/beat-test smoke|multi|vm|all`, plus harness
+kill-test/failover.
 
 ## Benchmarks — CI ramp, 2026-12-12
 
-GitHub Actions 4 vCPU runner, client and server sharing the machine,
-C++ harness, mixed workload, pipeline 1, 5 s per level, connections
-cumulative. Runner variance is large — compare within one run only.
-Full harness and raw artifacts:
-[beat-erlang bench](https://github.com/psrockstar098/beat-erlang/tree/main/bench).
+## Latest results — CI ramp, 2026-12-12
 
-| Connections | Zig single | Zig multi | Zig io_uring | Zig VM | Erlang |
-|---:|---:|---:|---:|---:|---:|
-| 1k | 75,182 | 167,157 | 163,650 | 121,105 | 66,196 |
-| 100k | 73,845 | 121,457 | 119,896 | 83,393 | 79,106 |
-| 350k | 62,736 | **114,215** | 117,329 | 62,493 | 47,460 |
-| 500k | 59,576 | **110,830** | 106,380 | 67,480 | timed out |
+Run [48983438623](https://github.com/psrockstar098/beat-erlang/actions/runs/48983438623),
+bench `20261212-141230` (pass 2: SSO inline keys, store memory −40%,
+VM fuel −15%, parallel connect issuing). Runner variance is large —
+compare within this run only. C++ harness, mixed workload, pipeline 1,
+5 s per level, connections cumulative, same parameters for all, 4 vCPU
+runner shared by client and server. CPU 100% = one core.
 
-ops/s. All five held 350k with 0 errors; all four Zig variants held
-500k. Memory at 350k: Zig multi 180.2 MB vs Erlang 3,638.4 MB.
-io_uring matches epoll speed at ~11× the memory, so epoll multi is
-the default.
+| Target | Zig single | Zig multi | Zig VM | Erlang |
+|---:|---|---|---|---|
+| 1k | 57,866 ops/s | 137,169 ops/s | 96,522 ops/s | 50,229 ops/s |
+| 5k | 39,007 | 104,479 | 73,149 | 44,458 |
+| 10k | 44,329 | 85,218 | 59,398 | 43,800 |
+| 30k | 45,941 | 75,136 | 44,715 | 45,888 |
+| 50k | 62,694 | 105,331 | 58,359 | 64,740 |
+| 80k | 64,851 | 105,694 | 62,106 | 64,479 |
+| 100k | 65,746 | 107,299 | 65,695 | 67,922 |
+| 150k | 64,535 | 106,995 | 58,753 | 60,747 |
+| 200k | 60,139 | 109,870 | 54,873 | 57,257 |
+| 350k | 57,799 | 106,394 | 48,875 | 39,363 |
+
+**All four held every level 1k→350k, 0 errors everywhere.**
+**500k held and measured** (separate run segment): multi 96,877 ops/s,
+VM 46,842 ops/s, 0 errors; single/Erlang 500k skipped on time budget.
+
+| Target | Single RSS | Multi RSS | VM RSS | Erlang RSS |
+|---:|---|---|---|---|
+| 50k | 44.4 MB | 64.5 MB | 58.6 MB | 1,076.2 MB |
+| 100k | 69.5 MB | 103.4 MB | 82.7 MB | 1,732.7 MB |
+| 200k | 115.4 MB | 135.1 MB | 130.9 MB | 2,454.4 MB |
+| 350k | 121.9 MB | 166.0 MB | 137.2 MB | 3,323.0 MB |
+
+### Results in simple words
+
+The six tests, same run as above:
+
+1. **Scalability** — more connections, does it keep working? Yes, all
+   four held 1k→350k, 0 errors. Multi speed stayed flat ~106k ops/s
+   from 50k to 350k.
+2. **Concurrency** — many connections at the same time. All four held
+   the full 350,000; multi and VM also held 500,000.
+3. **Load** — work done per second. At 350k: multi 106,394 ops/s,
+   single 57,799, VM 48,875, Erlang 39,363.
+4. **Performance** — p99 (slowest 1% of replies) at 350k: multi
+   ~3.2 s, VM ~5.0 s, single ~5.2 s, Erlang ~5.8 s. (Pipeline 1:
+   most of this wait is queueing, held ÷ ops/s.)
+5. **CPU** at 350k (100% = one core): single 91%, multi 168%,
+   Erlang 209%, VM 229%.
+6. **Memory** at 350k: single 121.9 MB, VM 137.2 MB, multi
+   166.0 MB, Erlang 3,323.0 MB (~20× multi).
+
+Verdict: multi ~2.7× Erlang's throughput at 350k at ~1/20 the
+memory; all three Zig variants beat Erlang at 350k. Pass-2 targets,
+honest: memory hit (store −40%), VM CPU/op ~−15%, speed 1–2×
+missed — 2 syscalls/op floor at pipeline 1. Runner variance 20–40%
+between runs — compare within one run only. History, including bad
+runs: `bench/STATUS.md`.
+
+**io_uring measured** (CI run 49020856843, 2026-12-12, same-run
+compare, serving-path evidence in artifact: multi-reactor active,
+4 workers): all five held 1k→350k, 0 errors. At 350k: uring
+117,329 ops/s vs epoll multi 114,215 (+2.7%), single 62,736,
+VM 62,493, Erlang 47,460. At 500k: uring 106,380 vs multi 110,830
+(−4%), VM 67,480, single 59,576, Erlang timed out. Honest cost:
+uring RSS 1,967.5 MB at 350k vs multi 180.2 MB (~11×, ~5.9 KB/conn
+buffers), CPU 182% vs 159%. No speed jump yet — epoll multi stays
+default; next lever is shrinking uring per-connection buffers /
+registered buffers, not more rings.
 
 ## Architecture
 
-| Piece | What it does |
-|---|---|
-| `zig/src/event_loop.zig`, `uring.zig` | epoll / io_uring reactors, SO_REUSEPORT |
-| `zig/src/kv.zig`, `crdt.zig` | sharded store, G-Counter / OR-Set |
-| `zig/src/wal.zig`, `snapshot.zig`, `lsm.zig` | durability: WAL, snapshots, RocksDB |
-| `zig/src/gossip.zig` | SWIM-lite membership + replication |
-| `zig/src/actor.zig`, `supervisor.zig`, `vm.zig` | actors, supervision, WASM VM actors |
-| `sdk/c`, `sdk/go` | client SDKs: pooling, reconnect, batching, mTLS |
+| Piece | Zig | Erlang |
+|---|---|---|
+| Actors + supervision | Hand-built; VM variant = WASM actors | Built-in OTP |
+| Multi-core | SO_REUSEPORT reactors, key-sharded store, work-stealing | Built-in schedulers |
+| Storage | WAL (group commit) + snapshots + RocksDB LSM | per-shard WAL files (group commit) + snapshots + ETS |
+| Replication | Gossip (SWIM-lite), CRDTs (PN-Counter, OR-Set) | Gossip, CRDTs |
+| mTLS | OpenSSL 3.0, tested live | OTP `ssl`, tested live |
+| SIMD | `@Vector` hash, OpenSSL SHA-256 (asm) | — |
+| Lock-free queues | Hand-built MPMC + SPSC | Built-in |
+| io_uring | Multi-reactor, opt-in `--uring`; CI-benched: epoll-multi speed at ~11× memory, epoll stays default | — |
+| QUIC | ngtcp2 linked, handshake blocked here; TCP fallback live | Planned |
+| DPDK | `rte_eal` wired, no packet I/O here | — |
+| GPU, eBPF | Planned only — not built | — |
 
 ## Honest limits
 
-- GPU path not built; eBPF planned; DPDK wired, no packet I/O.
-- QUIC handshake blocked (no libngtcp2-crypto-ossl); TCP fallback.
-- VM is an interpreter (zwasm), not a JIT; actor pool bounded.
-- No client auth by design: trusted network / mTLS only.
-- Numbers are from a shared CI runner, not a dedicated server;
-  1M+ connections need bigger hosts and separate load generators.
+- 500k held and measured for multi (96,877 ops/s) and VM (46,842),
+  0 errors, on the shared 4 vCPU runner; single/Erlang 500k skipped
+  on time budget. 1M+ needs a large host + several load generators.
+- VM is a zwasm interpreter, one reactor per worker, bounded actor
+  pool; mTLS doesn't combine with `--vm` yet. Detail: `docs/vm.md`.
+- GPU and eBPF are planned, not built. QUIC handshake and DPDK packet
+  I/O are blocked in this environment; TCP carries the real traffic.
+- Erlang still wins on process isolation at scale, preemptive
+  fairness (raw Zig has none), and hot code upgrades.
+- Language bindings (C/C++/Go/Rust) come after the library beats
+  Erlang; C and Go client SDKs already exist in `sdk/`.
+- Security: hard-tested both sides 2026-12-12. Before fixes Erlang
+  was less safe (unauthenticated gossip + unsafe deserialization =
+  remote atom exhaustion); criticals fixed both sides, now roughly
+  tied — Zig slightly ahead on attack surface, Erlang on fault
+  isolation. Plaintext client port has no auth (trusted network
+  only; mTLS is the authenticated mode), gossip accepts only
+  configured peers, VM HOTSWAP/SPAWN need `--vm-admin`.
 
 ## Documentation
 
-- [Concurrency](docs/concurrency.md) · [System design](docs/system-design.md) · [VM](docs/vm.md)
-- [SDKs](docs/sdk.md) · [Security](docs/security.md) · [Zig status](zig/STATUS.md)
+- [docs/concurrency.md](docs/concurrency.md) — how 350k concurrent connections are achieved
+- [docs/system-design.md](docs/system-design.md) — spec, components, data flow, durability, limits
+- [docs/vm.md](docs/vm.md) — VM variant detail
+- [docs/sdk.md](docs/sdk.md) — C/Go SDK design
+- [docs/security.md](docs/security.md) + [docs/security-erlang.md](docs/security-erlang.md) — threat model, fixed criticals, accepted risks
+- [bench/STATUS.md](bench/STATUS.md) — full run history, bad runs included
+- [zig/STATUS.md](zig/STATUS.md) — current Zig state
+
+## Layout
+
+```
+zig/           Zig library + server (STATUS.md = current state)
+apps/erlang/   OTP reference
+bench/         C++ harness + results/ (README.md = how to run/read)
+docs/          concurrency, system-design, vm, sdk, security
+sdk/c, sdk/go  client SDKs
+```
 
 ## Community & Support
 
-- Issues: bugs and questions. Best for: reproducible problems.
-- [beat-erlang](https://github.com/psrockstar098/beat-erlang): benchmarks, Erlang reference, development. Best for: verifying numbers.
+- [GitHub Issues](https://github.com/psrockstar098/beat-erlang/issues) — Best for: bugs and benchmark questions.
+- [GitHub Discussions](https://github.com/psrockstar098/beat-erlang/discussions) — Best for: design ideas and use cases.
 
 ## Contributing
 
-Develop in beat-erlang, verify there (tests + CI ramp), then release
-here. Keep changes measured: numbers in this README only from CI
-artifacts.
+Contributions welcome. Benchmark claims need a run link and machine
+spec — compare within one run only.
 
 ## Security
 
-Do not open a public issue for a vulnerability. Contact the owner
-privately first.
+Found a vulnerability? Do **not** open a public issue — contact the
+maintainer privately via GitHub.
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE) © 2026 Dominic Rockson
