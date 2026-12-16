@@ -73,6 +73,34 @@ The Erlang reference, the benchmark harness and its full run
 history (`bench/STATUS.md`, bad runs included) are in the lab repo
 [beat-erlang](https://github.com/psrockstar098/beat-erlang).
 
+## Embed the library (Zig package)
+
+The full server library is a Zig package module, `beat` — embed
+the real store/event loop/WAL/gossip/actors in your own program,
+not just a client:
+
+```sh
+zig fetch --save=beat https://github.com/psrockstar098/BEAT/archive/refs/heads/main.tar.gz
+```
+
+```zig
+// build.zig
+const beat = b.dependency("beat", .{ .target = target, .optimize = optimize });
+exe.root_module.addImport("beat", beat.module("beat"));
+```
+
+```zig
+const beat = @import("beat");
+var store = beat.kv.Store.init(gpa, "my-app", null, null);
+defer store.deinit();
+try store.set("k", "v");
+```
+
+Modules: `actor sys supervisor scheduler lockfree net uring
+event_loop wal snapshot kv pubsub lsm crdt gossip simd numa tls
+quic dpdk ebpf gpu vm protocol_v2`. Root `zig build` builds
+`beat-zig`; `zig build test` runs the library tests.
+
 ## Client SDKs
 
 Two SDKs under `sdk/`, same API shape, each with its own README,

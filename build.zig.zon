@@ -1,0 +1,20 @@
+.{
+    .name = .beat,
+    .version = "2.2.1",
+    .fingerprint = 0xd5f9069c16813533,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .zwasm = .{
+            .url = "https://github.com/zwasm/zwasm/archive/938729582d20fffddf87de8bac616fce2bb7e3b4.tar.gz",
+            .hash = "zwasm-2.12.2-FT1Fv315qwBu7gmz3EeNuzeLnBM0d08eNgKTV5epelV4",
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "zig",
+        "docs",
+        "README.md",
+        "LICENSE",
+    },
+}
