@@ -98,7 +98,7 @@ try store.set("k", "v");
 
 Modules: `actor sys supervisor scheduler lockfree net uring
 event_loop wal snapshot kv pubsub lsm crdt gossip simd numa tls
-quic dpdk ebpf gpu vm protocol_v2`. Root `zig build` builds
+vm protocol`. Root `zig build` builds
 `beat-zig`; `zig build test` runs the library tests.
 
 ## Client SDKs

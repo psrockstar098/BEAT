@@ -146,10 +146,6 @@ Stated once, matched exactly on both sides:
 
 | Piece | State |
 |---|---|
-| GPU offload | Planned only — no GPU here, no fake code (`gpu.zig`) |
-| eBPF / XDP | Planned only — design + integration point documented (`ebpf.zig`) |
-| QUIC | ngtcp2 linked; handshake blocked in this environment; TCP fallback carries traffic (`quic.zig`) |
-| DPDK | `rte_eal` wired; no packet I/O here (`dpdk.zig`) |
 | io_uring | Multi-reactor loop, opt-in `--uring`, CI-benched 2026-12-12: epoll-multi speed, ~11× memory; epoll default (`uring.zig`) |
 | Zig VM | Interpreter, one host thread, actor pool default 16; ~23.6 MB binary vs ~5.8 MB raw |
 | Erlang DEL | Resurrection via anti-entropy possible (above) |
@@ -160,10 +156,10 @@ Stated once, matched exactly on both sides:
 
 ```
 zig/src/        Zig implementation (event_loop, kv, wal, vm, gossip, …)
-sdk/            client SDKs (js, python)
-docs/           concurrency, system-design, vm, protocol, sdk, security
-(Lab repo beat-erlang, not shipped here: apps/erlang OTP reference,
-bench/ C++ harness, .github CI ramp.)
+apps/erlang/    Erlang/OTP implementation
+bench/          C++ harness (bench.cpp), run.sh, tune.sh, results/
+docs/           concurrency.md, system-design.md, vm.md
+.github/        CI: build, unit tests, 1k..350k ramp, 500k attempt
 ```
 
 ## Build, run, bench
@@ -176,8 +172,13 @@ cd zig && zig build -j2
 ./zig-out/bin/beat-zig --vm --port 5555 --data-dir /tmp/beat-zig        # VM actors
 ./zig-out/bin/beat-zig --port 5555 --data-dir /tmp/beat-zig --peers host:5555  # clustered
 
-# Erlang reference + benchmark harness live in the lab repo
-# (beat-erlang: apps/erlang, bench/run.sh compare) — not shipped here.
+# Erlang (OTP 25+)
+cd apps/erlang && make && make test
+bash run.sh --port 5556 --data-dir /tmp/beat-erl
+
+# Benchmark: all four, 1k..350k ramp, six tests
+# (scalability, concurrency, load, performance, CPU, memory)
+bash bench/run.sh compare
 ```
 
 Tests: Zig unit 49 passed / 3 skipped, Erlang eunit 11/11, smoke

@@ -2,7 +2,7 @@
 //! `beat` module so other Zig projects (e.g. Dragon) embed the real
 //! library itself — actor/sys/supervisor/scheduler/lockfree/net/
 //! uring/event_loop/wal/snapshot/kv/pubsub/lsm/crdt/gossip/simd/
-//! numa/tls/quic/dpdk/ebpf/gpu/vm/protocol_v2 — not a client SDK.
+//! tls/vm/protocol — not a client SDK.
 //! `zig build` also builds the `beat-zig` server executable;
 //! `zig build test` runs the library tests. The `zig/` directory
 //! keeps its own build for the lab workflow; this root build wires
@@ -19,8 +19,6 @@ fn headerExists(path: []const u8) bool {
 const Probes = struct {
     have_openssl: bool,
     lsm_backend: []const u8,
-    have_ngtcp2: bool,
-    have_dpdk: bool,
 };
 
 fn probe() Probes {
@@ -29,8 +27,6 @@ fn probe() Probes {
     return .{
         .have_openssl = headerExists("/usr/include/openssl/ssl.h"),
         .lsm_backend = if (have_rocksdb) "rocksdb" else if (have_leveldb) "leveldb" else "none",
-        .have_ngtcp2 = headerExists("/usr/include/ngtcp2/ngtcp2.h"),
-        .have_dpdk = headerExists("/usr/include/dpdk/rte_eal.h"),
     };
 }
 
@@ -59,8 +55,6 @@ fn beatModuleNamed(
     const options = b.addOptions();
     options.addOption([]const u8, "lsm_backend", p.lsm_backend);
     options.addOption(bool, "have_tls", p.have_openssl);
-    options.addOption(bool, "have_quic", p.have_ngtcp2);
-    options.addOption(bool, "have_dpdk", p.have_dpdk);
 
     var imports: std.ArrayList(std.Build.Module.Import) = .empty;
     imports.append(b.allocator, .{ .name = "build_options", .module = options.createModule() }) catch @panic("OOM");
@@ -82,24 +76,6 @@ fn beatModuleNamed(
             .optimize = optimize,
         });
         imports.append(b.allocator, .{ .name = "c_lsm", .module = tc.createModule() }) catch @panic("OOM");
-    }
-    if (p.have_ngtcp2) {
-        const tc = b.addTranslateC(.{
-            .root_source_file = b.path("zig/src/c/c_ngtcp2.h"),
-            .target = target,
-            .optimize = optimize,
-        });
-        imports.append(b.allocator, .{ .name = "c_ngtcp2", .module = tc.createModule() }) catch @panic("OOM");
-    }
-    if (p.have_dpdk) {
-        const tc = b.addTranslateC(.{
-            .root_source_file = b.path("zig/src/c/c_dpdk.h"),
-            .target = target,
-            .optimize = optimize,
-        });
-        tc.addIncludePath(.{ .cwd_relative = "/usr/include/dpdk" });
-        tc.addIncludePath(.{ .cwd_relative = "/usr/include/x86_64-linux-gnu/dpdk" });
-        imports.append(b.allocator, .{ .name = "c_dpdk", .module = tc.createModule() }) catch @panic("OOM");
     }
 
     const module_options: std.Build.Module.CreateOptions = .{
@@ -135,8 +111,8 @@ fn beatModuleNamed(
             .root_source_file = guest.getEmittedBin(),
         });
     }
-    mod.addAnonymousImport("protocol_v2_golden", .{
-        .root_source_file = b.path("zig/tests/protocol_v2_golden.txt"),
+    mod.addAnonymousImport("protocol_golden", .{
+        .root_source_file = b.path("zig/tests/protocol_golden.txt"),
     });
     linkDeps(mod, p);
     return mod;
@@ -152,8 +128,6 @@ fn linkDeps(mod: *std.Build.Module, p: Probes) void {
     } else if (std.mem.eql(u8, p.lsm_backend, "leveldb")) {
         mod.linkSystemLibrary("leveldb", .{});
     }
-    if (p.have_ngtcp2) mod.linkSystemLibrary("ngtcp2", .{});
-    if (p.have_dpdk) mod.linkSystemLibrary("rte_eal", .{});
 }
 
 pub fn build(b: *std.Build) void {
