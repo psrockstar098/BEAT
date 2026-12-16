@@ -119,11 +119,11 @@ SDK connection ramps, honest: the JS SDK held 50,000
 connections with 0 errors — but on this VM that took sharding
 across multiple client/server processes (hard fd limit 4096), so
 it is **not** a true single-server 50k proof; that needs CI or a
-host with a raised fd limit (JS `bench/ramp.mjs --sdk-only`).
+host with a raised fd limit (lab CI server ramp).
 The Python SDK held every level it attempted at lower counts
 (to 3,000, capped by the same fd limit, not by the client).
 Per-SDK numbers, including where the SDK trails raw sockets:
-each SDK's `bench/RESULTS*.md`.
+each SDK's `bench/RESULTS-audit2-2026-12-14.md`.
 
 SDK speed, 2026-12-13 optimize pass (interleaved median-of-5, 0 errors;
 full method/tables in each SDK's bench results). Two raw baselines,
