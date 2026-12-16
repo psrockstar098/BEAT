@@ -51,7 +51,7 @@ including where Zig loses:
 - [x] **BEAT Protocol v2.2.1** — binary frames, HELLO negotiation,
   BATCH/QUIET, extension TLVs, durability/idempotency, AUTH, PUSH;
   v1 line protocol unchanged on the same port. Both SDKs ship a v2
-  client with opt-in v1 fallback. [docs/protocol-v2.md](docs/protocol-v2.md)
+  client (one per SDK; no v1 client). [docs/protocol-v2.md](docs/protocol-v2.md)
 - [x] **mTLS** — OpenSSL 3.0, tested live; client SDKs in JS/TS
   and Python (`sdk/`), with pooling, reconnect and batching.
   [docs/sdk.md](docs/sdk.md)
@@ -106,7 +106,7 @@ vm protocol`. Root `zig build` builds
 Two SDKs under `sdk/`, same API shape, each with its own README,
 example, tests and bench/ramp results. Both include a BEAT
 Protocol v2.2.1 client (HELLO, BATCH/QUIET, PUSH, extension TLVs,
-structured errors) with v1 fallback:
+structured errors):
 
 | SDK | Path |
 |---|---|
