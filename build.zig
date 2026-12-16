@@ -42,6 +42,19 @@ pub fn beatModule(
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
 ) *std.Build.Module {
+    return beatModuleNamed(b, target, optimize, null);
+}
+
+/// Same as `beatModule`, but when `name` is set the module is
+/// registered with `b.addModule(name, ...)` — the canonical way a
+/// package exposes a module to dependents (`dep.module(name)`),
+/// replacing the earlier `createModule` + `b.modules.put` hack.
+fn beatModuleNamed(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    name: ?[]const u8,
+) *std.Build.Module {
     const p = probe();
     const options = b.addOptions();
     options.addOption([]const u8, "lsm_backend", p.lsm_backend);
@@ -89,13 +102,14 @@ pub fn beatModule(
         imports.append(b.allocator, .{ .name = "c_dpdk", .module = tc.createModule() }) catch @panic("OOM");
     }
 
-    const mod = b.createModule(.{
+    const module_options: std.Build.Module.CreateOptions = .{
         .root_source_file = b.path("zig/src/root.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
         .imports = imports.toOwnedSlice(b.allocator) catch @panic("OOM"),
-    });
+    };
+    const mod = if (name) |n| b.addModule(n, module_options) else b.createModule(module_options);
 
     // VM actors: zwasm package + embedded guest binaries.
     const zwasm_dep = b.dependency("zwasm", .{ .target = target, .optimize = optimize });
@@ -150,8 +164,7 @@ pub fn build(b: *std.Build) void {
         "Optimization mode (default ReleaseFast)",
     ) orelse .fast;
 
-    const wired = beatModule(b, target, optimize);
-    b.modules.put(b.allocator, "beat", wired) catch @panic("OOM");
+    const wired = beatModuleNamed(b, target, optimize, "beat");
 
     const exe_mod = b.createModule(.{
         .root_source_file = b.path("zig/src/main.zig"),
